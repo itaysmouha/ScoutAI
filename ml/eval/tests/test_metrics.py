@@ -1,0 +1,126 @@
+import json
+from dataclasses import replace
+
+import pytest
+
+from ml.eval.ground_truth import load_clip
+from ml.eval.metrics import evaluate
+from ml.eval.stages import oracle
+
+CATEGORIES = {"player": 1, "goalkeeper": 2, "referee": 3, "ball": 4}
+FRAMES = 4
+
+
+def write_clip(clip_dir):
+    """Five objects far apart (so they never overlap) moving right over 4 frames."""
+    objects = [  # track_id, class, team, x, size
+        (1, "player", "left", 100, 50),
+        (2, "player", "right", 400, 50),
+        (3, "goalkeeper", "left", 700, 50),
+        (4, "referee", None, 1000, 50),
+        (5, "ball", None, 1300, 12),
+    ]
+    clip_dir.mkdir()
+    labels = {
+        "images": [
+            {"image_id": str(f), "file_name": f"{f:06d}.jpg"}
+            for f in range(1, FRAMES + 1)
+        ],
+        "categories": [
+            {"supercategory": "object", "id": i, "name": n}
+            for n, i in CATEGORIES.items()
+        ],
+        "annotations": [
+            {
+                "image_id": str(f),
+                "track_id": tid,
+                "supercategory": "object",
+                "category_id": CATEGORIES[cls],
+                "attributes": {"team": team},
+                "bbox_image": {"x": x + 10 * f, "y": 300, "w": size, "h": size * 2},
+            }
+            for f in range(1, FRAMES + 1)
+            for tid, cls, team, x, size in objects
+        ],
+    }
+    (clip_dir / "Labels-GameState.json").write_text(json.dumps(labels))
+    return clip_dir
+
+
+@pytest.fixture
+def clips(tmp_path):
+    dirs = [write_clip(tmp_path / name) for name in ("A", "B")]
+    gt = {d.name: load_clip(d) for d in dirs}
+    preds = {d.name: oracle(d) for d in dirs}
+    return gt, preds
+
+
+def edit(preds, fn):
+    """Apply fn(clip, frame, pred) -> pred | None to every prediction; None drops it."""
+    return {
+        clip: {
+            f: [q for p in ps if (q := fn(clip, f, p)) is not None]
+            for f, ps in frames.items()
+        }
+        for clip, frames in preds.items()
+    }
+
+
+def test_oracle_scores_one_on_every_metric(clips):
+    gt, preds = clips
+    metrics = evaluate(gt, preds)
+    assert {"det/mAP", "det/AP50", "track/HOTA", "track/IDF1", "team/accuracy"} <= set(
+        metrics
+    )
+    assert metrics == pytest.approx(dict.fromkeys(metrics, 1.0))
+
+
+def test_dropped_track_lowers_detection_and_tracking(clips):
+    gt, preds = clips
+    m = evaluate(gt, edit(preds, lambda c, f, p: None if p.track_id == 1 else p))
+    assert m["det/AP/player"] == pytest.approx(0.5, abs=0.02)  # half the players found
+    assert m["det/AP/ball"] == pytest.approx(1.0)
+    assert m["track/HOTA"] < 1
+    assert m["track/IDF1"] == pytest.approx(64 / 72)  # 32 of 40 boxes: 2*32 / (40 + 32)
+
+
+def test_id_swap_lowers_association_only(clips):
+    gt, preds = clips
+    swap = {1: 2, 2: 1}
+    m = evaluate(
+        gt,
+        edit(
+            preds,
+            lambda c, f, p: (
+                replace(p, track_id=swap.get(p.track_id, p.track_id)) if f >= 3 else p
+            ),
+        ),
+    )
+    assert m["det/mAP"] == pytest.approx(1.0)
+    assert m["track/DetA"] == pytest.approx(1.0)
+    assert m["track/AssA"] < 1
+    assert m["track/IDF1"] < 1
+
+
+def test_team_labels_may_be_flipped_per_clip(clips):
+    gt, preds = clips
+    flip = {"left": "right", "right": "left"}
+    flipped_b = edit(
+        preds, lambda c, f, p: replace(p, team=flip.get(p.team)) if c == "B" else p
+    )
+    assert evaluate(gt, flipped_b)["team/accuracy"] == pytest.approx(1.0)
+
+    one_wrong = edit(
+        flipped_b,
+        lambda c, f, p: (
+            replace(p, team="right") if (c, f, p.track_id) == ("A", 1, 1) else p
+        ),
+    )
+    # 24 team boxes (3 per frame x 4 frames x 2 clips), one wrong
+    assert evaluate(gt, one_wrong)["team/accuracy"] == pytest.approx(23 / 24)
+
+
+def test_skips_tracking_and_team_without_those_fields(clips):
+    gt, preds = clips
+    m = evaluate(gt, edit(preds, lambda c, f, p: replace(p, track_id=None, team=None)))
+    assert all(k.startswith("det/") for k in m)
