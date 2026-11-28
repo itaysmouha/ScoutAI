@@ -1,0 +1,6 @@
+boto3[crt]
+mlflow
+numpy
+pycocotools
+scipy
+sn-trackeval
