@@ -102,3 +102,28 @@ resource "aws_iam_role_policy" "app" {
     ]
   })
 }
+
+# Kaggle and Colab notebooks can't use `aws login`, so they get a long-lived key
+# that can only upload trained weights (ml/train/train_template.ipynb)
+resource "aws_iam_user" "notebook" {
+  name = "scoutai-notebook"
+}
+
+resource "aws_iam_user_policy" "notebook" {
+  name = "scoutai-notebook"
+  user = aws_iam_user.notebook.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "s3:PutObject"
+      Resource = "${aws_s3_bucket.media.arn}/models/*"
+    }]
+  })
+}
+
+# The secret is kept only in the local state; see the outputs
+resource "aws_iam_access_key" "notebook" {
+  user = aws_iam_user.notebook.name
+}
