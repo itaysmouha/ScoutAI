@@ -124,3 +124,42 @@ def test_skips_tracking_and_team_without_those_fields(clips):
     gt, preds = clips
     m = evaluate(gt, edit(preds, lambda c, f, p: replace(p, track_id=None, team=None)))
     assert all(k.startswith("det/") for k in m)
+
+
+# Scored for every stage: players, goalkeepers and referees together as "person"
+PERSON_AND_BALL = [
+    "det/AP/person",
+    "det/AP50/person",
+    "det/AP/ball",
+    "det/AP50/ball",
+    "det/mAP",
+    "det/AP50",
+]
+
+
+def test_no_detections_scores_zero_instead_of_crashing(clips):
+    gt, preds = clips
+    m = evaluate(gt, edit(preds, lambda c, f, p: None))
+    assert m == dict.fromkeys(PERSON_AND_BALL, 0.0)
+
+
+def test_coco_classes_are_scored_as_person_and_ball(clips):
+    gt, preds = clips
+    as_coco = edit(
+        preds,
+        lambda c, f, p: replace(
+            p, cls="ball" if p.cls == "ball" else "person", track_id=None, team=None
+        ),
+    )
+    # No role AP: a COCO model can't tell players from referees
+    assert evaluate(gt, as_coco) == pytest.approx(dict.fromkeys(PERSON_AND_BALL, 1.0))
+
+
+def test_wrong_roles_still_find_every_person(clips):
+    gt, preds = clips
+    everyone_a_player = edit(
+        preds, lambda c, f, p: replace(p, cls="player") if p.cls != "ball" else p
+    )
+    m = evaluate(gt, everyone_a_player)
+    assert m["det/AP/person"] == pytest.approx(1.0)
+    assert m["det/AP/referee"] == 0  # every referee box was labelled player

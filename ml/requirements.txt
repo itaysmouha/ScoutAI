@@ -4,3 +4,4 @@ numpy
 pycocotools
 scipy
 sn-trackeval
+ultralytics==8.4.213

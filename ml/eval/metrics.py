@@ -16,7 +16,8 @@ from trackeval.metrics import HOTA, Identity
 from ml.eval.ground_truth import Box
 from ml.eval.stages import Pred
 
-CLASSES = ["player", "goalkeeper", "referee", "ball"]
+ROLES = ["player", "goalkeeper", "referee"]
+PERSON_OR_BALL = dict.fromkeys([*ROLES, "person"], "person") | {"ball": "ball"}
 FLIP = {"left": "right", "right": "left"}
 
 Clips = dict[str, dict[int, list]]  # clip name -> frame -> boxes
@@ -47,39 +48,77 @@ def iou(a: list[Box | Pred], b: list[Box | Pred]) -> np.ndarray:
 
 
 def detection(gt: Clips, preds: Clips) -> dict[str, float]:
-    """COCO AP (IoU .5:.95) and AP50 per class, and their mean over classes."""
+    """COCO AP (IoU .5:.95) and AP50.
+
+    Players, goalkeepers and referees are always scored together as "person" as
+    well, so a COCO model (which knows no football roles) and a fine-tuned one
+    compare on the same numbers: det/mAP and det/AP50 average person and ball.
+    AP per role is added only for stages that output roles.
+    """
+    coarse = _coco_ap(gt, preds, ["person", "ball"], PERSON_OR_BALL.get)
+    metrics = coarse | {
+        "det/mAP": float(
+            np.mean([v for k, v in coarse.items() if k.startswith("det/AP/")])
+        ),
+        "det/AP50": float(
+            np.mean([v for k, v in coarse.items() if k.startswith("det/AP50/")])
+        ),
+    }
+    if any(
+        p.cls in ROLES
+        for frames in preds.values()
+        for ps in frames.values()
+        for p in ps
+    ):
+        metrics |= _coco_ap(gt, preds, ROLES, lambda cls: cls)
+    return metrics
+
+
+def _coco_ap(gt: Clips, preds: Clips, classes: list[str], label) -> dict[str, float]:
+    """AP and AP50 for each of `classes` that has ground truth. `label` maps a box's
+    class to the class it's scored as; boxes it maps outside `classes` are left out."""
     images, anns, dets = [], [], []
     for clip, frames in gt.items():
         for frame, boxes in frames.items():
             image_id = len(images) + 1
             images.append({"id": image_id})
             for b in boxes:
-                anns.append(
-                    {
-                        "id": len(anns) + 1,
-                        "image_id": image_id,
-                        "category_id": CLASSES.index(b.cls) + 1,
-                        "bbox": [b.x, b.y, b.w, b.h],
-                        "area": b.w * b.h,
-                        "iscrowd": 0,
-                    }
-                )
+                if (cls := label(b.cls)) in classes:
+                    anns.append(
+                        {
+                            "id": len(anns) + 1,
+                            "image_id": image_id,
+                            "category_id": classes.index(cls) + 1,
+                            "bbox": [b.x, b.y, b.w, b.h],
+                            "area": b.w * b.h,
+                            "iscrowd": 0,
+                        }
+                    )
             for p in preds[clip].get(frame, []):
-                dets.append(
-                    {
-                        "image_id": image_id,
-                        "category_id": CLASSES.index(p.cls) + 1,
-                        "bbox": [p.x, p.y, p.w, p.h],
-                        "score": p.score,
-                    }
-                )
+                if (cls := label(p.cls)) in classes:
+                    dets.append(
+                        {
+                            "image_id": image_id,
+                            "category_id": classes.index(cls) + 1,
+                            "bbox": [p.x, p.y, p.w, p.h],
+                            "score": p.score,
+                        }
+                    )
+
+    if (
+        not dets
+    ):  # pycocotools' loadRes fails on an empty list; finding nothing scores 0
+        present = sorted({a["category_id"] for a in anns})
+        return {
+            f"det/{m}/{classes[k - 1]}": 0.0 for k in present for m in ("AP", "AP50")
+        }
 
     with contextlib.redirect_stdout(io.StringIO()):  # pycocotools prints progress
         coco_gt = COCO()
         coco_gt.dataset = {
             "images": images,
             "annotations": anns,
-            "categories": [{"id": i + 1, "name": c} for i, c in enumerate(CLASSES)],
+            "categories": [{"id": i + 1, "name": c} for i, c in enumerate(classes)],
         }
         coco_gt.createIndex()
         ev = COCOeval(coco_gt, coco_gt.loadRes(dets), "bbox")
@@ -90,14 +129,11 @@ def detection(gt: Clips, preds: Clips) -> dict[str, float]:
     # take area "all" and 100 dets. A class with no ground truth stays at -1.
     precision = ev.eval["precision"][:, :, :, 0, -1]
     metrics = {}
-    for k, cls in enumerate(CLASSES):
+    for k, cls in enumerate(classes):
         p = precision[:, :, k]
         if (p > -1).any():
             metrics[f"det/AP/{cls}"] = float(p.mean())
             metrics[f"det/AP50/{cls}"] = float(p[0].mean())
-    present = [c for c in CLASSES if f"det/AP/{c}" in metrics]
-    metrics["det/mAP"] = float(np.mean([metrics[f"det/AP/{c}"] for c in present]))
-    metrics["det/AP50"] = float(np.mean([metrics[f"det/AP50/{c}"] for c in present]))
     return metrics
 
 
