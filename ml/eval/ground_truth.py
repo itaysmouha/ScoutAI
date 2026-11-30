@@ -18,7 +18,13 @@ class Box:
 
 def load_clip(clip_dir: str | Path) -> dict[int, list[Box]]:
     """Map frame number (1-based, as in img1/000001.jpg) to the boxes in that frame."""
-    labels = json.loads((Path(clip_dir) / "Labels-GameState.json").read_text())
+    return boxes_by_frame(
+        json.loads((Path(clip_dir) / "Labels-GameState.json").read_text())
+    )
+
+
+def boxes_by_frame(labels: dict) -> dict[int, list[Box]]:
+    """The same, from an already-parsed Labels-GameState.json."""
     classes = {
         c["id"]: c["name"]
         for c in labels["categories"]

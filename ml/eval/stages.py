@@ -4,6 +4,7 @@ A stage takes an eval clip's folder and returns its predictions for each frame.
 #25 (COCO YOLO) and #30 (ByteTrack) add their stages to STAGES.
 """
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -13,6 +14,10 @@ from ml.eval.data import CACHE
 from ml.eval.ground_truth import load_clip
 
 COCO_IDS = {0: "person", 32: "ball"}  # COCO's "person" and "sports ball"
+MODELS = CACHE.parent / "models"
+# The #26 fine-tune's best.pt. Pinned, so a later training run can't silently
+# change what football1280 scores.
+FOOTBALL_WEIGHTS = "models/gsr-yolo26m-1280/20261130T033010Z/best.pt"
 
 
 @dataclass(frozen=True)
@@ -40,13 +45,42 @@ def oracle(clip_dir: Path) -> dict[int, list[Pred]]:
 
 def coco(clip_dir: Path, imgsz: int) -> dict[int, list[Pred]]:
     """Pretrained COCO yolo26m: it finds people and balls but knows no football
-    roles. conf=0.001 keeps almost every box, so mAP sees the whole
-    precision-recall curve rather than only the confident detections."""
-    import torch
-    from ultralytics import YOLO  # heavy, and only this stage needs it
+    roles."""
+    MODELS.mkdir(parents=True, exist_ok=True)
+    weights = MODELS / "yolo26m.pt"  # Ultralytics downloads it on first use
+    return detect(clip_dir, weights, imgsz, COCO_IDS, classes=list(COCO_IDS))
 
-    weights = CACHE.parent / "models" / "yolo26m.pt"  # downloaded on first use
-    weights.parent.mkdir(parents=True, exist_ok=True)
+
+def football(clip_dir: Path, imgsz: int) -> dict[int, list[Pred]]:
+    """yolo26m fine-tuned on SoccerNet GSR (#26) to find players, goalkeepers,
+    referees and the ball. NMS is per class, as for coco: agnostic NMS gave the
+    same person and ball AP but lower goalkeeper and referee AP, because it
+    drops a person's second-choice role box."""
+    weights = MODELS / FOOTBALL_WEIGHTS.removeprefix("models/")
+    if not weights.exists():  # first use needs AWS credentials and S3_BUCKET
+        import boto3
+
+        weights.parent.mkdir(parents=True, exist_ok=True)
+        boto3.client("s3").download_file(
+            os.environ["S3_BUCKET"], FOOTBALL_WEIGHTS, str(weights)
+        )
+    return detect(clip_dir, weights, imgsz)
+
+
+def detect(
+    clip_dir: Path,
+    weights: Path,
+    imgsz: int,
+    names: dict[int, str] | None = None,
+    classes: list[int] | None = None,
+) -> dict[int, list[Pred]]:
+    """Run a YOLO model over the clip's frames. conf=0.001 keeps almost every
+    box, so mAP sees the whole precision-recall curve rather than only the
+    confident detections. names maps class ids to Pred classes (default: the
+    model's own names); classes keeps only those ids (default: all)."""
+    import torch
+    from ultralytics import YOLO  # heavy, and only these stages need it
+
     device = (
         "mps"
         if torch.backends.mps.is_available()
@@ -58,18 +92,20 @@ def coco(clip_dir: Path, imgsz: int) -> dict[int, list[Pred]]:
         clip_dir / "img1",
         stream=True,
         conf=0.001,
-        classes=list(COCO_IDS),
         imgsz=imgsz,
         device=device,
+        classes=classes,
         verbose=False,
     )
-    return {int(Path(r.path).stem): coco_preds(r.boxes) for r in results}
+    return {
+        int(Path(r.path).stem): yolo_preds(r.boxes, names or r.names) for r in results
+    }
 
 
-def coco_preds(boxes) -> list[Pred]:
-    """Ultralytics boxes (corner coordinates, COCO class ids) to Preds."""
+def yolo_preds(boxes, names: dict[int, str]) -> list[Pred]:
+    """Ultralytics boxes (corner coordinates, class ids) to Preds."""
     return [
-        Pred(COCO_IDS[int(c)], s, x1, y1, x2 - x1, y2 - y1)
+        Pred(names[int(c)], s, x1, y1, x2 - x1, y2 - y1)
         for (x1, y1, x2, y2), s, c in zip(
             boxes.xyxy.tolist(), boxes.conf.tolist(), boxes.cls.tolist()
         )
@@ -80,4 +116,5 @@ STAGES: dict[str, Stage] = {
     "oracle": oracle,
     "coco640": partial(coco, imgsz=640),
     "coco1280": partial(coco, imgsz=1280),
+    "football1280": partial(football, imgsz=1280),
 }
