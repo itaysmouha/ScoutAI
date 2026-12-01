@@ -36,9 +36,11 @@ The CI jobs in `.github/workflows/ci.yml` run these checks, so run the ones your
 ## Data and training
 
 - Train on free Kaggle or Colab T4 GPUs and upload the trained weights to S3 under `models/`.
-- **Data sources:** SoccerNet only. Use GSR-2025 for detection, tracking and teams, and Calibration-2023 for the pitch.
+- **Data sources:** SoccerNet and SoccerTrack v2.
+  - SoccerNet: GSR-2025 for broadcast detection, tracking and teams, and Calibration-2023 for the pitch.
+  - SoccerTrack v2 (CC BY 4.0, Hugging Face `atomscott/soccertrack-v2`, gated): full matches from a fixed panoramic camera, with full-match labels (see #79). It's 145 GB, so stream it rather than downloading it all.
 - **Excluded data:** the DFL Kaggle data and the Roboflow football datasets, on licence grounds (see #21).
-- **Keep training data out of the eval set:** the eval clips come from GSR test games 7, 8 and 11, so train on other games only.
+- **Keep training data out of the eval set:** the GSR eval clips come from test games 7, 8 and 11, so train on other games only. For SoccerTrack v2, M7 and M9 are test and M2 and M10 are validation, so train on M1, M3–M6 and M8 only.
 
 ## Workflow
 
@@ -46,3 +48,4 @@ The CI jobs in `.github/workflows/ci.yml` run these checks, so run the ones your
 - Branch from `origin/main` with a short kebab-case name and no prefix, e.g. `eval-harness`.
 - PR titles read `<what it does> (#N)`. The body starts with `Closes #N.` so merging moves the ticket to Done.
 - ML tickets record their numbers in MLflow and post the eval report on the issue.
+- Claude writes the code and Itay reviews PRs when needed. So each PR body says which approach was taken and why, and what to check.
