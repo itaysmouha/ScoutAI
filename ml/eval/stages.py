@@ -4,6 +4,7 @@ A stage takes an eval clip's folder and returns its predictions for each frame.
 #25 (COCO YOLO) and #30 (ByteTrack) add their stages to STAGES.
 """
 
+import hashlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ MODELS = CACHE.parent / "models"
 # The #26 fine-tune's best.pt. Pinned, so a later training run can't silently
 # change what football1280 scores.
 FOOTBALL_WEIGHTS = "models/gsr-yolo26m-1280/20261130T033010Z/best.pt"
+FOOTBALL_SHA256 = "a9bee0b933aa9b07e7cb52da1ea3dd75d346f16f02257300912d679498e4e90b"
 
 
 @dataclass(frozen=True)
@@ -43,15 +45,15 @@ def oracle(clip_dir: Path) -> dict[int, list[Pred]]:
     }
 
 
-def coco(clip_dir: Path, imgsz: int) -> dict[int, list[Pred]]:
+def coco(clip_dir: Path, imgsz: int, **predict) -> dict[int, list[Pred]]:
     """Pretrained COCO yolo26m: it finds people and balls but knows no football
     roles."""
     MODELS.mkdir(parents=True, exist_ok=True)
     weights = MODELS / "yolo26m.pt"  # Ultralytics downloads it on first use
-    return detect(clip_dir, weights, imgsz, COCO_IDS, classes=list(COCO_IDS))
+    return detect(clip_dir, weights, imgsz, COCO_IDS, classes=list(COCO_IDS), **predict)
 
 
-def football(clip_dir: Path, imgsz: int) -> dict[int, list[Pred]]:
+def football(clip_dir: Path, imgsz: int, **predict) -> dict[int, list[Pred]]:
     """yolo26m fine-tuned on SoccerNet GSR (#26) to find players, goalkeepers,
     referees and the ball. NMS is per class, as for coco: agnostic NMS gave the
     same person and ball AP but lower goalkeeper and referee AP, because it
@@ -64,7 +66,12 @@ def football(clip_dir: Path, imgsz: int) -> dict[int, list[Pred]]:
         boto3.client("s3").download_file(
             os.environ["S3_BUCKET"], FOOTBALL_WEIGHTS, str(weights)
         )
-    return detect(clip_dir, weights, imgsz)
+        if hashlib.sha256(weights.read_bytes()).hexdigest() != FOOTBALL_SHA256:
+            weights.unlink()
+            raise RuntimeError(
+                f"{FOOTBALL_WEIGHTS} in S3 doesn't match its pinned SHA-256"
+            )
+    return detect(clip_dir, weights, imgsz, **predict)
 
 
 def detect(
@@ -73,11 +80,13 @@ def detect(
     imgsz: int,
     names: dict[int, str] | None = None,
     classes: list[int] | None = None,
+    **predict,
 ) -> dict[int, list[Pred]]:
     """Run a YOLO model over the clip's frames. conf=0.001 keeps almost every
     box, so mAP sees the whole precision-recall curve rather than only the
     confident detections. names maps class ids to Pred classes (default: the
-    model's own names); classes keeps only those ids (default: all)."""
+    model's own names); classes keeps only those ids (default: all). predict
+    passes extra Ultralytics predict settings (e.g. iou, max_det) for tuning."""
     import torch
     from ultralytics import YOLO  # heavy, and only these stages need it
 
@@ -96,6 +105,7 @@ def detect(
         device=device,
         classes=classes,
         verbose=False,
+        **predict,
     )
     return {
         int(Path(r.path).stem): yolo_preds(r.boxes, names or r.names) for r in results
@@ -117,4 +127,10 @@ STAGES: dict[str, Stage] = {
     "coco640": partial(coco, imgsz=640),
     "coco1280": partial(coco, imgsz=1280),
     "football1280": partial(football, imgsz=1280),
+}
+
+# Stage functions whose keyword settings `python -m ml.eval.tune` may vary.
+TUNABLE: dict[str, Callable[..., dict[int, list[Pred]]]] = {
+    "coco": coco,
+    "football": football,
 }
