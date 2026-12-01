@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+# The repo is public, so the token only needs to read the code.
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Runs on main all finish, so every
+# merged commit gets checked.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   python:
     runs-on: ubuntu-latest
@@ -66,4 +76,6 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
+      # vite build strips types without checking them
+      - run: npx tsc --noEmit -p tsconfig.json && npx tsc --noEmit -p tsconfig.node.json
       - run: npm run build
