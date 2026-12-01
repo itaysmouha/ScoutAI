@@ -17,7 +17,7 @@ The CI jobs in `.github/workflows/ci.yml` run these checks, so run the ones your
 - **API and worker tests:** `pytest`.
 - **ML tests:** `pytest ml`. They have their own CI job because MLflow and TrackEval are heavy. Keep ML tests under `ml/`, out of the root `pytest.ini` testpaths.
 - **Worker imports:** `cd services/worker && python -c "import worker"`, with the dummy env vars from CI. Add every new worker import to `services/worker/requirements.txt`, because CI installs only that file.
-- **Frontend:** `cd frontend && npm run lint && npm run build`. The build is `vite build` and doesn't type-check. `npx tsc --noEmit` already fails on missing `@types/node`, and CI doesn't run it.
+- **Frontend:** `cd frontend && npm run lint && npx tsc --noEmit -p tsconfig.json && npx tsc --noEmit -p tsconfig.node.json && npm run build`. The build is `vite build`, which doesn't type-check, so CI runs `tsc` for both tsconfigs separately.
 - **Run locally:** `make install`, then `make api`, `make worker` and `make web`. The README's "Run locally" section has the one-time AWS setup.
 
 ## Eval harness
