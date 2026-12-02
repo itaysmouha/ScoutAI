@@ -1,91 +1,115 @@
-# pipeline.py
-"""
-Phase 1: YOLO pipeline skeleton.
+"""The analysis pipeline: download → decode → detect → summarise.
 
-Later this module will:
-  - download the video from S3 (or receive a local path),
-  - run YOLOv8 detection + tracking,
-  - compute football-specific metrics,
-  - generate an annotated video.
-
-For now it just returns dummy metrics + a placeholder output.
+Each slow stage saves its output in the job's folder, .cache/jobs/<jobId>/, and
+is skipped when that file already exists. So a retried job doesn't download or
+detect again, and later stages (tracking, #30) can re-run on saved detections.
 """
 
+from collections.abc import Iterator
 from datetime import datetime, timezone
-from typing import Dict, Tuple
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+from ultralytics import YOLO
 
 from metrics_schema import Metrics
+from ml.eval.data import CACHE
+from ml.eval.stages import football_weights, pick_device, yolo_preds
+
+JOBS = CACHE.parent / "jobs"
+IMGSZ = 1280  # the size the #26 model was trained and scored at
+# Lowest score saved. ByteTrack (#30) matches leftover tracks against boxes
+# down to 0.1 in its second pass, so lower boxes would never be used.
+DETECT_CONF = 0.1
+# People per frame counts boxes from this score up; on the tune split it matched
+# the labelled median count best (#28). Referees are counted too, because the
+# detector calls some teams' players referees (#26), until team assignment
+# decides roles.
+COUNT_CONF = 0.2
+PEOPLE = ["player", "goalkeeper", "referee"]
+SCHEMA = pa.schema(
+    [("frame", pa.int32()), ("cls", pa.string())]
+    + [(k, pa.float32()) for k in ("score", "x", "y", "w", "h")]
+)
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def run_pipeline(job_id: str, s3, bucket: str, key: str) -> tuple[dict, bytes]:
+    """Analyse s3://bucket/key and return the metrics JSON and the output file."""
+    work = JOBS / job_id
+    video = download(s3, bucket, key, work)
+    metrics = summarise(job_id, detect(video, work / "detections.parquet"))
+    # The annotated video comes in a later epic.
+    output = f"Placeholder output for job {job_id}\nInput: s3://{bucket}/{key}\n"
+    return metrics, output.encode()
 
 
-def run_yolo_pipeline_stub(
-    job_id: str,
-    s3_bucket: str,
-    s3_key_input: str,
-) -> Tuple[Dict, bytes]:
-    """
-    Phase 1 stub for the YOLO pipeline.
+def download(s3, bucket: str, key: str, work: Path) -> Path:
+    """Fetch the input video once. download_file writes to a temporary name and
+    renames it when done, so an interrupted download never looks finished."""
+    video = work / f"input{Path(key).suffix}"
+    if not video.exists():
+        work.mkdir(parents=True, exist_ok=True)
+        s3.download_file(bucket, key, str(video))
+    return video
 
-    Args:
-        job_id: The job identifier from DynamoDB/SQS.
-        s3_bucket: Name of the input bucket.
-        s3_key_input: S3 key of the input video.
 
-    Returns:
-        metrics: dict that matches what the frontend expects.
-        output_bytes: binary content for the “annotated” output.
-    """
+def frames(video: Path) -> Iterator[np.ndarray]:
+    """Decode the video one frame at a time, in the BGR order Ultralytics expects."""
+    cap = cv2.VideoCapture(str(video))
+    ok, frame = cap.read()
+    if not ok:
+        raise ValueError(f"no frames could be decoded from {video.name}")
+    while ok:
+        yield frame
+        ok, frame = cap.read()
+    cap.release()
 
-    # later:
-    # 1. Download from S3 to /tmp/job-{job_id}.mp4
-    # 2. Run YOLOv8 inference + tracking
-    # 3. Generate metrics + annotated video
-    # 4. Return (metrics_dict, annotated_video_bytes)
 
-    metrics = Metrics.model_validate({
-        "jobId": job_id,
-        "generatedAt": now_iso(),
-        "summary": {
-            "playersDetected": 22,
-            "frames": 3450,
-            "durationSeconds": 115.0,
+def detect(video: Path, out: Path) -> pa.Table:
+    """Run the #26 football model on every frame and save one row per box.
+    Frames are numbered from 1, as in the eval labels; frames with no boxes
+    have no rows, so the frame count and fps go in the file metadata."""
+    if not out.exists():
+        # Checked first, so a video that can't be timed fails before hours of
+        # detection rather than after.
+        fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS)
+        if not fps > 0:
+            raise ValueError(f"can't read the frame rate of {video.name}")
+        model, device = YOLO(football_weights()), pick_device()
+        rows, n = [], 0
+        for n, frame in enumerate(frames(video), start=1):
+            r = model.predict(
+                frame, conf=DETECT_CONF, imgsz=IMGSZ, device=device, verbose=False
+            )[0]
+            rows += [
+                {"frame": n, "cls": p.cls, "score": p.score, "x": p.x, "y": p.y, "w": p.w, "h": p.h}
+                for p in yolo_preds(r.boxes, r.names)
+            ]
+        meta = {"frames": str(n), "fps": str(fps)}
+        tmp = out.with_suffix(".tmp")  # a crash mid-write leaves no half file at out
+        pq.write_table(pa.Table.from_pylist(rows, SCHEMA.with_metadata(meta)), tmp)
+        tmp.rename(out)
+    return pq.read_table(out)
+
+
+def summarise(job_id: str, dets: pa.Table) -> dict:
+    """The metrics JSON. Only the summary is real so far; team and player
+    metrics need tracking and team assignment. Duration is frames / fps, so
+    it's approximate for variable-frame-rate (phone) video."""
+    n = int(dets.schema.metadata[b"frames"])
+    fps = float(dets.schema.metadata[b"fps"])
+    people = dets.filter(pc.field("cls").isin(PEOPLE) & (pc.field("score") >= COUNT_CONF))
+    per_frame = np.bincount(people["frame"].to_numpy(), minlength=n + 1)[1:]
+    return Metrics(
+        jobId=job_id,
+        generatedAt=datetime.now(timezone.utc).isoformat(),
+        summary={
+            "playersDetected": round(float(np.median(per_frame))),
+            "frames": n,
+            "durationSeconds": round(n / fps, 2),
         },
-        "teams": {
-            "home": {
-                "name": "Home FC",
-                "shots": 5,
-                "xg": 0.9,
-                "possessionPercent": 54,
-            },
-            "away": {
-                "name": "Away United",
-                "shots": 3,
-                "xg": 0.6,
-                "possessionPercent": 46,
-            },
-        },
-        "topPlayers": [
-            {
-                "name": "Player 10",
-                "distanceKm": 1.8,
-                "topSpeedKmh": 28.4,
-                "touches": 24,
-            },
-            {
-                "name": "Player 8",
-                "distanceKm": 1.4,
-                "topSpeedKmh": 27.1,
-                "touches": 18,
-            },
-        ],
-    }).model_dump(exclude_none=True)  # omit unset fields, as the frontend's optional types expect
-
-    # For now just a text placeholder; later this will be actual video bytes
-    output_bytes = f"Placeholder output for job {job_id}\nInput: s3://{s3_bucket}/{s3_key_input}\n".encode(
-        "utf-8"
-    )
-
-    return metrics, output_bytes
+    ).model_dump(exclude_none=True)  # omit unset fields, as the frontend's optional types expect

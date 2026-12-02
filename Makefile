@@ -12,7 +12,7 @@ api:
 	set -a && . services/api/.env && set +a && $(VENV)/bin/uvicorn services.api.main:app --reload --port 8000
 
 worker:
-	set -a && . services/worker/.env && set +a && $(VENV)/bin/python services/worker/worker.py
+	set -a && . services/worker/.env && set +a && PYTHONPATH=. $(VENV)/bin/python services/worker/worker.py
 
 web:
 	cd frontend && npm run dev

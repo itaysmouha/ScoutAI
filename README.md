@@ -104,4 +104,4 @@ You need Python 3.12+, Node 20+, Terraform 1.5+ and AWS CLI v2.
    make web      # http://localhost:5173
    ```
 
-Upload a short `.mp4` on the Upload page. The job should go from PENDING to COMPLETED within a few seconds; the analysis is still a stub.
+Upload a short `.mp4` on the Upload page. The worker runs the football detector on every frame, about 7 frames a second on an M2, so a 30-second clip takes about 2 minutes; the first job also downloads the model from S3. Until #29, keep clips under about a minute: a longer job outlasts the queue's 5-minute visibility timeout. The worker keeps each job's video and detections in `.cache/jobs/<jobId>/`.

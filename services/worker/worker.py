@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 import boto3
 from botocore.exceptions import ClientError
 
-from pipeline import run_yolo_pipeline_stub  # <-- NEW
+from pipeline import run_pipeline
 
 # ----------------------------
 # Environment configuration
@@ -71,13 +71,9 @@ def process(job: dict):
     except ClientError as e:
         print("WARN: could not mark PROCESSING:", e)
 
-    # 2️⃣ Call the analysis pipeline (stub for now)
+    # 2️⃣ Run the analysis pipeline
     try:
-        metrics, output_bytes = run_yolo_pipeline_stub(
-            job_id=job_id,
-            s3_bucket=BUCKET,
-            s3_key_input=s3_key_in,
-        )
+        metrics, output_bytes = run_pipeline(job_id, s3, BUCKET, s3_key_in)
     except Exception as e:
         print("ERROR in pipeline:", e)
         update_status(job_id, "FAILED", extra={"error": str(e)})

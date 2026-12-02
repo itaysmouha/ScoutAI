@@ -1,2 +1,6 @@
 boto3[crt]
+numpy
+opencv-python
+pyarrow
 pydantic
+ultralytics==8.4.213
