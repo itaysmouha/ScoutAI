@@ -53,11 +53,14 @@ def coco(clip_dir: Path, imgsz: int, **predict) -> dict[int, list[Pred]]:
     return detect(clip_dir, weights, imgsz, COCO_IDS, classes=list(COCO_IDS), **predict)
 
 
-def football(clip_dir: Path, imgsz: int, **predict) -> dict[int, list[Pred]]:
+def football(
+    clip_dir: Path, imgsz: int, one_ball: bool = False, **predict
+) -> dict[int, list[Pred]]:
     """yolo26m fine-tuned on SoccerNet GSR (#26) to find players, goalkeepers,
     referees and the ball. NMS is per class, as for coco: agnostic NMS gave the
     same person and ball AP but lower goalkeeper and referee AP, because it
-    drops a person's second-choice role box."""
+    drops a person's second-choice role box. one_ball keeps only each frame's
+    best ball (#27)."""
     weights = MODELS / FOOTBALL_WEIGHTS.removeprefix("models/")
     if not weights.exists():  # first use needs AWS credentials and S3_BUCKET
         import boto3
@@ -71,7 +74,18 @@ def football(clip_dir: Path, imgsz: int, **predict) -> dict[int, list[Pred]]:
             raise RuntimeError(
                 f"{FOOTBALL_WEIGHTS} in S3 doesn't match its pinned SHA-256"
             )
-    return detect(clip_dir, weights, imgsz, **predict)
+    frames = detect(clip_dir, weights, imgsz, **predict)
+    return {f: top_ball(ps) for f, ps in frames.items()} if one_ball else frames
+
+
+def top_ball(preds: list[Pred]) -> list[Pred]:
+    """Keep every non-ball box and only the highest-scoring ball, since there is
+    one ball in play. On the tune split this raised ball recall at 85% precision
+    because false balls that score below the real one in its frame drop out."""
+    balls = [p for p in preds if p.cls == "ball"]
+    if not balls:
+        return preds
+    return [p for p in preds if p.cls != "ball"] + [max(balls, key=lambda p: p.score)]
 
 
 def detect(
@@ -127,6 +141,7 @@ STAGES: dict[str, Stage] = {
     "coco640": partial(coco, imgsz=640),
     "coco1280": partial(coco, imgsz=1280),
     "football1280": partial(football, imgsz=1280),
+    "football1280-oneball": partial(football, imgsz=1280, one_ball=True),
 }
 
 # Stage functions whose keyword settings `python -m ml.eval.tune` may vary.
