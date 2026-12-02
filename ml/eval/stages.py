@@ -61,6 +61,13 @@ def football(
     same person and ball AP but lower goalkeeper and referee AP, because it
     drops a person's second-choice role box. one_ball keeps only each frame's
     best ball (#27)."""
+    frames = detect(clip_dir, football_weights(), imgsz, **predict)
+    return {f: top_ball(ps) for f, ps in frames.items()} if one_ball else frames
+
+
+def football_weights() -> Path:
+    """The pinned #26 weights in .cache/models. The worker uses them too, so it
+    runs the model the eval scored."""
     weights = MODELS / FOOTBALL_WEIGHTS.removeprefix("models/")
     if not weights.exists():  # first use needs AWS credentials and S3_BUCKET
         import boto3
@@ -74,8 +81,16 @@ def football(
             raise RuntimeError(
                 f"{FOOTBALL_WEIGHTS} in S3 doesn't match its pinned SHA-256"
             )
-    frames = detect(clip_dir, weights, imgsz, **predict)
-    return {f: top_ball(ps) for f, ps in frames.items()} if one_ball else frames
+    return weights
+
+
+def pick_device() -> str | int:
+    """Apple GPU, then NVIDIA GPU, then CPU."""
+    import torch
+
+    if torch.backends.mps.is_available():
+        return "mps"
+    return 0 if torch.cuda.is_available() else "cpu"
 
 
 def top_ball(preds: list[Pred]) -> list[Pred]:
@@ -101,22 +116,14 @@ def detect(
     confident detections. names maps class ids to Pred classes (default: the
     model's own names); classes keeps only those ids (default: all). predict
     passes extra Ultralytics predict settings (e.g. iou, max_det) for tuning."""
-    import torch
     from ultralytics import YOLO  # heavy, and only these stages need it
 
-    device = (
-        "mps"
-        if torch.backends.mps.is_available()
-        else 0
-        if torch.cuda.is_available()
-        else "cpu"
-    )
     results = YOLO(weights).predict(
         clip_dir / "img1",
         stream=True,
         conf=0.001,
         imgsz=imgsz,
-        device=device,
+        device=pick_device(),
         classes=classes,
         verbose=False,
         **predict,

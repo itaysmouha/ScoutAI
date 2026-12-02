@@ -24,7 +24,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: services/api/requirements*.txt
+          cache-dependency-path: |
+            services/api/requirements*.txt
+            services/worker/requirements.txt
+      # The dev requirements include the worker's, so Ultralytics: install
+      # CPU-only torch first, as the ml job does.
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -r services/api/requirements-dev.txt
       - run: ruff check .
       - run: pytest
@@ -38,10 +43,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -r services/worker/requirements.txt
       - run: python -c "import worker"
         working-directory: services/worker
         env:
+          PYTHONPATH: ${{ github.workspace }}  # the pipeline imports ml.eval from the repo root
           S3_BUCKET: test
           JOBS_TABLE: test
           SQS_JOBS_URL: https://sqs.eu-central-1.amazonaws.com/123456789012/test
