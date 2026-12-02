@@ -71,7 +71,38 @@ def detection(gt: Clips, preds: Clips) -> dict[str, float]:
         for p in ps
     ):
         metrics |= _coco_ap(gt, preds, ROLES, lambda cls: cls)
-    return metrics
+    return metrics | ball(gt, preds)
+
+
+def ball(gt: Clips, preds: Clips) -> dict[str, float]:
+    """Ball recall at the best score threshold that keeps precision >= 0.85.
+
+    The ball is ~14 px wide, so a box a few pixels off already fails IoU 0.5 and
+    AP calls it a miss. Here a prediction finds a ball if its centre lies within
+    the true box's longer side of the true centre. As in COCO, predictions claim
+    balls in score order, each ball once. Fixing the precision stops a stage from
+    raising recall just by keeping more low-score boxes.
+    """
+    hits, n_gt = [], 0  # (score, found a ball) for every ball prediction
+    for clip, frames in gt.items():
+        for frame, boxes in frames.items():
+            free = [b for b in boxes if b.cls == "ball"]
+            n_gt += len(free)
+            balls = [p for p in preds[clip].get(frame, []) if p.cls == "ball"]
+            for p in sorted(balls, key=lambda p: -p.score):
+                near = [b for b in free if _distance(b, p) <= max(b.w, b.h)]
+                if near:
+                    free.remove(min(near, key=lambda b: _distance(b, p)))
+                hits.append((p.score, bool(near)))
+    hits.sort(key=lambda h: -h[0])
+    found = np.cumsum([hit for _, hit in hits])
+    ok = found / np.arange(1, len(hits) + 1) >= 0.85
+    recall = found[ok].max() / n_gt if n_gt and ok.any() else 0.0
+    return {"det/ball_recall_p85": float(recall)}
+
+
+def _distance(a: Box | Pred, b: Box | Pred) -> float:
+    return float(np.hypot(a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2))
 
 
 def _coco_ap(gt: Clips, preds: Clips, classes: list[str], label) -> dict[str, float]:

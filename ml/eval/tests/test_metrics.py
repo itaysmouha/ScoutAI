@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 
 import pytest
@@ -134,6 +135,7 @@ PERSON_AND_BALL = [
     "det/AP50/ball",
     "det/mAP",
     "det/AP50",
+    "det/ball_recall_p85",
 ]
 
 
@@ -163,3 +165,50 @@ def test_wrong_roles_still_find_every_person(clips):
     m = evaluate(gt, everyone_a_player)
     assert m["det/AP/person"] == pytest.approx(1.0)
     assert m["det/AP/referee"] == 0  # every referee box was labelled player
+
+
+def move_ball(dx):
+    return lambda c, f, p: replace(p, x=p.x + dx) if p.cls == "ball" else p
+
+
+def with_false_ball(preds, score):
+    """Add a false ball 500 px from every true one, with this score."""
+    return {
+        clip: {
+            f: ps
+            + [replace(p, x=p.x + 500, score=score) for p in ps if p.cls == "ball"]
+            for f, ps in frames.items()
+        }
+        for clip, frames in preds.items()
+    }
+
+
+def test_ball_a_few_pixels_off_still_counts_as_found(clips):
+    gt, preds = clips
+    m = evaluate(gt, edit(preds, move_ball(8)))  # IoU 0.2 with the 12 px wide ball
+    assert m["det/ball_recall_p85"] == 1.0
+    assert m["det/AP50/ball"] == 0.0  # box overlap calls the same ball a miss
+
+
+def test_ball_far_from_the_true_one_is_a_miss(clips):
+    gt, preds = clips
+    m = evaluate(gt, edit(preds, move_ball(30)))  # beyond the box's longer side (24)
+    assert m["det/ball_recall_p85"] == 0.0
+
+
+def test_false_balls_scored_below_the_true_ones_cost_nothing(clips):
+    gt, preds = clips  # oracle balls score 1.0
+    assert evaluate(gt, with_false_ball(preds, 0.5))["det/ball_recall_p85"] == 1.0
+
+
+def test_false_balls_scored_above_the_true_ones_ruin_precision(clips):
+    gt, preds = clips
+    low = edit(preds, lambda c, f, p: replace(p, score=0.5) if p.cls == "ball" else p)
+    m = evaluate(gt, with_false_ball(low, 0.9))  # precision never rises above 0.5
+    assert m["det/ball_recall_p85"] == 0.0
+
+
+def test_metric_names_are_valid_mlflow_names(clips):
+    gt, preds = clips
+    for name in evaluate(gt, preds):  # MLflow refuses to log anything else
+        assert re.fullmatch(r"[\w\-. :/]+", name), name
