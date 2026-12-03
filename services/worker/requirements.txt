@@ -1,4 +1,5 @@
 boto3[crt]
+lap==0.5.14
 numpy
 opencv-python
 pyarrow

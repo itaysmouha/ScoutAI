@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 import pipeline
 from metrics_schema import Metrics
-from pipeline import detect, download, frames, summarise
+from pipeline import detect, download, frames, summarise, track
 
 
 def detections(rows: list[dict], frames: int, fps: float) -> pa.Table:
@@ -80,6 +80,34 @@ def test_detect_reuses_saved_detections_without_the_video(tmp_path):
     assert table.to_pylist() == pq.read_table(out).to_pylist()
     assert table.schema.metadata[b"frames"] == b"3"
 
+
+
+def test_track_saves_each_detection_with_its_track_id(tmp_path):
+    # Two players moving right. Frame 2 has no boxes, so it has no rows.
+    rows = [
+        {"frame": f, "cls": "player", "score": 0.9, "x": x + 5.0 * f, "y": 300.0, "w": 50.0, "h": 100.0}
+        for f in (1, 3)
+        for x in (100.0, 900.0)
+    ]
+
+    table = track(detections(rows, frames=3, fps=25.0), tmp_path / "tracks.parquet")
+
+    saved = pq.read_table(tmp_path / "tracks.parquet")
+    assert saved.to_pylist() == table.to_pylist()
+    assert sorted(r["frame"] for r in saved.to_pylist()) == [1, 1, 3, 3]
+    left = {r["track_id"] for r in saved.to_pylist() if r["x"] < 500}
+    right = {r["track_id"] for r in saved.to_pylist() if r["x"] >= 500}
+    assert len(left) == len(right) == 1 and left != right
+    assert saved.schema.metadata[b"frames"] == b"3"  # later stages need it too
+
+
+def test_track_reuses_saved_tracks(tmp_path):
+    out = tmp_path / "tracks.parquet"
+    pq.write_table(pa.Table.from_pylist([{"frame": 1, "track_id": 7}]), out)
+
+    table = track(detections(ROWS, frames=3, fps=2.0), out)
+
+    assert table.to_pylist() == [{"frame": 1, "track_id": 7}]
 
 def write_video(path: Path, n: int) -> Path:
     """An n-frame 25 fps mp4."""

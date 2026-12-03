@@ -1,11 +1,12 @@
-"""The analysis pipeline: download → decode → detect → summarise.
+"""The analysis pipeline: download → decode → detect → track → summarise.
 
 Each slow stage saves its output in the job's folder, .cache/jobs/<jobId>/, and
 is skipped when that file already exists. So a retried job doesn't download or
-detect again, and later stages (tracking, #30) can re-run on saved detections.
+detect again, and tracking (#30) can re-run on saved detections.
 """
 
 from collections.abc import Iterator
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,8 @@ from ultralytics import YOLO
 
 from metrics_schema import Metrics
 from ml.eval.data import CACHE
-from ml.eval.stages import football_weights, pick_device, yolo_preds
+from ml.eval.stages import Pred, football_weights, pick_device, yolo_preds
+from ml.eval.stages import track as bytetrack
 
 JOBS = CACHE.parent / "jobs"
 IMGSZ = 1280  # the size the #26 model was trained and scored at
@@ -35,13 +37,16 @@ SCHEMA = pa.schema(
     [("frame", pa.int32()), ("cls", pa.string())]
     + [(k, pa.float32()) for k in ("score", "x", "y", "w", "h")]
 )
+TRACKS = SCHEMA.append(pa.field("track_id", pa.int32()))
 
 
 def run_pipeline(job_id: str, s3, bucket: str, key: str) -> tuple[dict, bytes]:
     """Analyse s3://bucket/key and return the metrics JSON and the output file."""
     work = JOBS / job_id
     video = download(s3, bucket, key, work)
-    metrics = summarise(job_id, detect(video, work / "detections.parquet"))
+    dets = detect(video, work / "detections.parquet")
+    track(dets, work / "tracks.parquet")  # used by the player metrics to come
+    metrics = summarise(job_id, dets)
     # The annotated video comes in a later epic.
     output = f"Placeholder output for job {job_id}\nInput: s3://{bucket}/{key}\n"
     return metrics, output.encode()
@@ -89,11 +94,32 @@ def detect(video: Path, out: Path) -> pa.Table:
                 {"frame": n, "cls": p.cls, "score": p.score, "x": p.x, "y": p.y, "w": p.w, "h": p.h}
                 for p in yolo_preds(r.boxes, r.names)
             ]
-        meta = {"frames": str(n), "fps": str(fps)}
-        tmp = out.with_suffix(".tmp")  # a crash mid-write leaves no half file at out
-        pq.write_table(pa.Table.from_pylist(rows, SCHEMA.with_metadata(meta)), tmp)
-        tmp.rename(out)
+        save(rows, SCHEMA.with_metadata({"frames": str(n), "fps": str(fps)}), out)
     return pq.read_table(out)
+
+
+def track(dets: pa.Table, out: Path) -> pa.Table:
+    """Add each detection's ByteTrack ID (#30) as a track_id column. Boxes the
+    tracker drops are left out (see ml.eval.stages.track), so there are fewer
+    rows than detections; the frame count and fps carry over."""
+    if not out.exists():
+        frames: dict[int, list[Pred]] = {}
+        for r in dets.to_pylist():
+            frames.setdefault(r["frame"], []).append(
+                Pred(r["cls"], r["score"], r["x"], r["y"], r["w"], r["h"])
+            )
+        rows = [
+            {"frame": f, **asdict(p)} for f, ps in bytetrack(frames).items() for p in ps
+        ]
+        save(rows, TRACKS.with_metadata(dets.schema.metadata), out)
+    return pq.read_table(out)
+
+
+def save(rows: list[dict], schema: pa.Schema, out: Path) -> None:
+    """Write via a temporary file, so a crash mid-write leaves no half file at out."""
+    tmp = out.with_suffix(".tmp")
+    pq.write_table(pa.Table.from_pylist(rows, schema), tmp)
+    tmp.rename(out)
 
 
 def summarise(job_id: str, dets: pa.Table) -> dict:
