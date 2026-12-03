@@ -7,7 +7,7 @@ A stage takes an eval clip's folder and returns its predictions for each frame.
 import hashlib
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -20,6 +20,8 @@ MODELS = CACHE.parent / "models"
 # change what football1280 scores.
 FOOTBALL_WEIGHTS = "models/gsr-yolo26m-1280/20261130T033010Z/best.pt"
 FOOTBALL_SHA256 = "a9bee0b933aa9b07e7cb52da1ea3dd75d346f16f02257300912d679498e4e90b"
+# Boxes overlapping more than this are one object seen twice (tracking only).
+SAME_OBJECT_IOU = 0.7
 
 
 @dataclass(frozen=True)
@@ -143,12 +145,53 @@ def yolo_preds(boxes, names: dict[int, str]) -> list[Pred]:
     ]
 
 
+def track(frames: dict[int, list[Pred]]) -> dict[int, list[Pred]]:
+    """Give each box a ByteTrack ID (#30), with Ultralytics' bytetrack.yaml: a
+    box from 0.25 starts or extends a track, one from 0.1 can only extend one
+    (so a half-hidden player keeps their ID), and a lost track is dropped after
+    30 frames. Frames are numbered from 1, and missing frames count as frames
+    with no boxes, so lost tracks age by real time. Returns the detected boxes,
+    not the Kalman filter's estimates. Boxes no track claimed are dropped, and
+    so is the first box of a track that starts after frame 1: ByteTrack only
+    confirms it when its second box matches, so one-frame false positives
+    never get an ID."""
+    import numpy as np
+    import torch
+    from torchvision.ops import nms
+    from ultralytics.engine.results import Boxes
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.utils import YAML, IterableSimpleNamespace
+    from ultralytics.utils.checks import check_yaml
+
+    tracker = BYTETracker(
+        IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml")))
+    )
+    tracked = {}
+    for f in range(1, max(frames, default=0) + 1):
+        preds = frames.get(f, [])
+        xyxy = [[p.x, p.y, p.x + p.w, p.y + p.h] for p in preds]
+        # Per-class NMS (#26) can leave a player and a referee box on one
+        # person. ByteTrack ignores classes, so keep only the best of boxes
+        # that overlap this much, or the second would start a ghost track.
+        keep = nms(
+            torch.tensor(xyxy, dtype=torch.float).reshape(-1, 4),
+            torch.tensor([p.score for p in preds], dtype=torch.float),
+            SAME_OBJECT_IOU,
+        ).tolist()
+        boxes = np.array([[*xyxy[i], preds[i].score, 0] for i in keep]).reshape(-1, 6)
+        out = tracker.update(Boxes(boxes, orig_shape=(0, 0)))  # shape unused
+        # A row is x1, y1, x2, y2, track id, score, class, index into boxes
+        tracked[f] = [replace(preds[keep[int(r[7])]], track_id=int(r[4])) for r in out]
+    return tracked
+
+
 STAGES: dict[str, Stage] = {
     "oracle": oracle,
     "coco640": partial(coco, imgsz=640),
     "coco1280": partial(coco, imgsz=1280),
     "football1280": partial(football, imgsz=1280),
     "football1280-oneball": partial(football, imgsz=1280, one_ball=True),
+    "football1280-bytetrack": lambda clip_dir: track(football(clip_dir, imgsz=1280)),
 }
 
 # Stage functions whose keyword settings `python -m ml.eval.tune` may vary.

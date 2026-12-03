@@ -1,7 +1,9 @@
+from dataclasses import replace
+
 import torch
 from ultralytics.engine.results import Boxes
 
-from ml.eval.stages import COCO_IDS, Pred, top_ball, yolo_preds
+from ml.eval.stages import COCO_IDS, Pred, top_ball, track, yolo_preds
 
 
 def boxes(*rows):
@@ -45,3 +47,62 @@ def test_top_ball_keeps_every_person_and_only_the_best_ball():
     ]
     assert top_ball(people + balls) == people + [balls[1]]
     assert top_ball(people) == people
+
+
+def player(frame: int, x: float = 100.0, score: float = 0.9, cls: str = "player") -> Pred:
+    """A person box that moves 5 px right per frame."""
+    return Pred(cls, score, x + 5 * frame, 300, 50, 100)
+
+
+def by_x(preds: list[Pred]) -> list[Pred]:
+    return sorted(preds, key=lambda p: p.x)
+
+
+def test_track_gives_each_moving_player_one_id_and_keeps_its_detected_box():
+    frames = {f: [player(f), player(f, x=900, score=0.8)] for f in (1, 2, 3)}
+
+    tracked = track(frames)
+
+    ids = [[p.track_id for p in by_x(tracked[f])] for f in frames]
+    assert ids[0] == ids[1] == ids[2] and len(set(ids[0])) == 2
+    for f in frames:  # the detection itself, not the Kalman filter's estimate
+        assert [replace(p, track_id=None) for p in by_x(tracked[f])] == frames[f]
+
+
+def test_track_follows_a_player_with_two_role_boxes_as_one_track():
+    # Per-class NMS (#26) can keep a player and a referee box on one person;
+    # ByteTrack ignores classes, so the second box would start a ghost track.
+    frames = {
+        f: [player(f), Pred("referee", 0.6, 101 + 5 * f, 301, 50, 100)]
+        for f in (1, 2, 3)
+    }
+
+    tracked = track(frames)
+
+    assert all([p.cls for p in ps] == ["player"] for ps in tracked.values())
+    assert len({p.track_id for ps in tracked.values() for p in ps}) == 1
+
+
+def test_a_track_lost_longer_than_the_buffer_comes_back_with_a_new_id():
+    # Frames 3-39 have no boxes, so they have no entry (as in the worker's saved
+    # detections), but the tracker must still count them as frames lost.
+    still = Pred("player", 0.9, 100, 300, 50, 100)
+    tracked = track({1: [still], 2: [still], 40: [still], 41: [still]})
+
+    assert tracked[41][0].track_id != tracked[2][0].track_id
+
+
+def test_a_low_score_box_extends_its_track():
+    # ByteTrack's second pass: a 0.15 box can't start a track but continues one,
+    # e.g. a player half hidden behind another.
+    frames = {
+        1: [player(1), player(1, x=900)],
+        2: [player(2, x=900, score=0.15), player(2)],  # low box first
+    }
+
+    tracked = track(frames)
+
+    assert by_x(tracked[2]) == [
+        replace(p, track_id=q.track_id)
+        for p, q in zip(by_x(frames[2]), by_x(tracked[1]))
+    ]
