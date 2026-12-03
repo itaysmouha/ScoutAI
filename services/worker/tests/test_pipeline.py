@@ -101,6 +101,19 @@ def test_track_saves_each_detection_with_its_track_id(tmp_path):
     assert saved.schema.metadata[b"frames"] == b"3"  # later stages need it too
 
 
+def test_track_uses_the_tuned_settings(tmp_path):
+    # Stock ByteTrack starts a track from a 0.3 box; the settings tuned in #31
+    # only start one from 0.39, so an unsure box on its own gets no track.
+    rows = [
+        {"frame": f, "cls": "player", "score": 0.3, "x": 100.0 + 5.0 * f, "y": 300.0, "w": 50.0, "h": 100.0}
+        for f in (1, 2, 3)
+    ]
+
+    table = track(detections(rows, frames=3, fps=25.0), tmp_path / "tracks.parquet")
+
+    assert table.num_rows == 0
+
+
 def test_track_reuses_saved_tracks(tmp_path):
     out = tmp_path / "tracks.parquet"
     pq.write_table(pa.Table.from_pylist([{"frame": 1, "track_id": 7}]), out)

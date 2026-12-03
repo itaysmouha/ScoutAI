@@ -8,7 +8,7 @@ import hashlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 from ml.eval.data import CACHE
@@ -22,6 +22,21 @@ FOOTBALL_WEIGHTS = "models/gsr-yolo26m-1280/20261130T033010Z/best.pt"
 FOOTBALL_SHA256 = "a9bee0b933aa9b07e7cb52da1ea3dd75d346f16f02257300912d679498e4e90b"
 # Boxes overlapping more than this are one object seen twice (tracking only).
 SAME_OBJECT_IOU = 0.7
+# track() settings tuned on the tune split (#31): HOTA 0.538 -> 0.594 there,
+# 0.540 -> 0.582 on the eval split. A box from 0.17 extends a track and one
+# from 0.39 starts one. Low = high turns ByteTrack's second, low-score pass
+# off, as every top trial did. A match needs only IoU 0.1 (match_thresh is
+# 1 - IoU), likely because the camera pans and the Kalman filter can't see it.
+# The buffer is in frames: 145 is 5.8 s at the clips' 25 fps; longer changed nothing.
+TUNED_TRACKER = {
+    "track_high_thresh": 0.17,
+    "track_low_thresh": 0.17,
+    "new_track_thresh": 0.39,
+    "track_buffer": 145,
+    "match_thresh": 0.9,
+    "fuse_score": False,
+    "same_object_iou": 0.75,
+}
 
 
 @dataclass(frozen=True)
@@ -145,11 +160,12 @@ def yolo_preds(boxes, names: dict[int, str]) -> list[Pred]:
     ]
 
 
-def track(frames: dict[int, list[Pred]]) -> dict[int, list[Pred]]:
+def track(frames: dict[int, list[Pred]], **settings) -> dict[int, list[Pred]]:
     """Give each box a ByteTrack ID (#30), with Ultralytics' bytetrack.yaml: a
     box from 0.25 starts or extends a track, one from 0.1 can only extend one
     (so a half-hidden player keeps their ID), and a lost track is dropped after
-    30 frames. Frames are numbered from 1, and missing frames count as frames
+    30 frames. settings override those yaml values and same_object_iou, for
+    tuning (#31). Frames are numbered from 1, and missing frames count as frames
     with no boxes, so lost tracks age by real time. Returns the detected boxes,
     not the Kalman filter's estimates. Boxes no track claimed are dropped, and
     so is the first box of a track that starts after frame 1: ByteTrack only
@@ -163,9 +179,11 @@ def track(frames: dict[int, list[Pred]]) -> dict[int, list[Pred]]:
     from ultralytics.utils import YAML, IterableSimpleNamespace
     from ultralytics.utils.checks import check_yaml
 
-    tracker = BYTETracker(
-        IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml")))
-    )
+    cfg = YAML.load(check_yaml("bytetrack.yaml")) | {"same_object_iou": SAME_OBJECT_IOU}
+    if unknown := settings.keys() - cfg.keys():
+        raise TypeError(f"unknown tracker settings: {sorted(unknown)}")
+    cfg |= settings
+    tracker = BYTETracker(IterableSimpleNamespace(**cfg))
     tracked = {}
     for f in range(1, max(frames, default=0) + 1):
         preds = frames.get(f, [])
@@ -176,7 +194,7 @@ def track(frames: dict[int, list[Pred]]) -> dict[int, list[Pred]]:
         keep = nms(
             torch.tensor(xyxy, dtype=torch.float).reshape(-1, 4),
             torch.tensor([p.score for p in preds], dtype=torch.float),
-            SAME_OBJECT_IOU,
+            cfg["same_object_iou"],
         ).tolist()
         boxes = np.array([[*xyxy[i], preds[i].score, 0] for i in keep]).reshape(-1, 6)
         out = tracker.update(Boxes(boxes, orig_shape=(0, 0)))  # shape unused
@@ -192,10 +210,18 @@ STAGES: dict[str, Stage] = {
     "football1280": partial(football, imgsz=1280),
     "football1280-oneball": partial(football, imgsz=1280, one_ball=True),
     "football1280-bytetrack": lambda clip_dir: track(football(clip_dir, imgsz=1280)),
+    "football1280-bytetrack-tuned": lambda clip_dir: track(
+        football(clip_dir, imgsz=1280), **TUNED_TRACKER
+    ),
 }
+
+# Detection doesn't change between tracking trials and takes ~2 min a clip, so
+# each process runs it once per clip and every trial only re-tracks (#31).
+_football1280 = cache(partial(football, imgsz=1280))
 
 # Stage functions whose keyword settings `python -m ml.eval.tune` may vary.
 TUNABLE: dict[str, Callable[..., dict[int, list[Pred]]]] = {
     "coco": coco,
     "football": football,
+    "bytetrack": lambda clip_dir, **settings: track(_football1280(clip_dir), **settings),
 }
