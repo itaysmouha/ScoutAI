@@ -19,13 +19,19 @@ from ultralytics import YOLO
 
 from metrics_schema import Metrics
 from ml.eval.data import CACHE
-from ml.eval.stages import Pred, football_weights, pick_device, yolo_preds
+from ml.eval.stages import (
+    TUNED_TRACKER,
+    Pred,
+    football_weights,
+    pick_device,
+    yolo_preds,
+)
 from ml.eval.stages import track as bytetrack
 
 JOBS = CACHE.parent / "jobs"
 IMGSZ = 1280  # the size the #26 model was trained and scored at
-# Lowest score saved. ByteTrack (#30) matches leftover tracks against boxes
-# down to 0.1 in its second pass, so lower boxes would never be used.
+# Lowest score saved. Stock ByteTrack (#30) uses boxes down to 0.1 in its
+# second pass; the tuned settings (#31) use none below 0.17.
 DETECT_CONF = 0.1
 # People per frame counts boxes from this score up; on the tune split it matched
 # the labelled median count best (#28). Referees are counted too, because the
@@ -109,7 +115,9 @@ def track(dets: pa.Table, out: Path) -> pa.Table:
                 Pred(r["cls"], r["score"], r["x"], r["y"], r["w"], r["h"])
             )
         rows = [
-            {"frame": f, **asdict(p)} for f, ps in bytetrack(frames).items() for p in ps
+            {"frame": f, **asdict(p)}
+            for f, ps in bytetrack(frames, **TUNED_TRACKER).items()
+            for p in ps
         ]
         save(rows, TRACKS.with_metadata(dets.schema.metadata), out)
     return pq.read_table(out)

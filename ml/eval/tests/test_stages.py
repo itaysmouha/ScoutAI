@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import pytest
 import torch
 from ultralytics.engine.results import Boxes
 
@@ -90,6 +91,32 @@ def test_a_track_lost_longer_than_the_buffer_comes_back_with_a_new_id():
     tracked = track({1: [still], 2: [still], 40: [still], 41: [still]})
 
     assert tracked[41][0].track_id != tracked[2][0].track_id
+
+
+def test_track_settings_override_bytetrack_yaml():
+    # The same 37-frame gap as above, but a 50-frame buffer waits it out (#31).
+    still = Pred("player", 0.9, 100, 300, 50, 100)
+    tracked = track({1: [still], 2: [still], 40: [still], 41: [still]}, track_buffer=50)
+
+    assert tracked[41][0].track_id == tracked[2][0].track_id
+
+
+def test_a_stricter_same_object_iou_keeps_both_role_boxes():
+    # The two boxes overlap at IoU 0.94, under 0.99, so both start tracks.
+    frames = {
+        f: [player(f), Pred("referee", 0.6, 101 + 5 * f, 301, 50, 100)]
+        for f in (1, 2, 3)
+    }
+
+    tracked = track(frames, same_object_iou=0.99)
+
+    assert len({p.track_id for ps in tracked.values() for p in ps}) == 2
+
+
+def test_track_rejects_an_unknown_setting():
+    # A typo in a tuning --param would otherwise tune nothing, silently.
+    with pytest.raises(TypeError, match="track_bufer"):
+        track({1: [player(1)]}, track_bufer=50)
 
 
 def test_a_low_score_box_extends_its_track():
