@@ -160,7 +160,12 @@ def yolo_preds(boxes, names: dict[int, str]) -> list[Pred]:
     ]
 
 
-def track(frames: dict[int, list[Pred]], **settings) -> dict[int, list[Pred]]:
+def track(
+    frames: dict[int, list[Pred]],
+    images: Callable | None = None,
+    tracker: str = "bytetrack",
+    **settings,
+) -> dict[int, list[Pred]]:
     """Give each box a ByteTrack ID (#30), with Ultralytics' bytetrack.yaml: a
     box from 0.25 starts or extends a track, one from 0.1 can only extend one
     (so a half-hidden player keeps their ID), and a lost track is dropped after
@@ -170,20 +175,24 @@ def track(frames: dict[int, list[Pred]], **settings) -> dict[int, list[Pred]]:
     not the Kalman filter's estimates. Boxes no track claimed are dropped, and
     so is the first box of a track that starts after frame 1: ByteTrack only
     confirms it when its second box matches, so one-frame false positives
-    never get an ID."""
+    never get an ID.
+
+    tracker="botsort" (#32) adds to ByteTrack camera-motion compensation and,
+    with with_reid, appearance matching, both of which need images: frame
+    number -> BGR image."""
     import numpy as np
     import torch
     from torchvision.ops import nms
     from ultralytics.engine.results import Boxes
-    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.trackers.track import TRACKER_MAP
     from ultralytics.utils import YAML, IterableSimpleNamespace
     from ultralytics.utils.checks import check_yaml
 
-    cfg = YAML.load(check_yaml("bytetrack.yaml")) | {"same_object_iou": SAME_OBJECT_IOU}
+    cfg = YAML.load(check_yaml(f"{tracker}.yaml")) | {"same_object_iou": SAME_OBJECT_IOU}
     if unknown := settings.keys() - cfg.keys():
         raise TypeError(f"unknown tracker settings: {sorted(unknown)}")
     cfg |= settings
-    tracker = BYTETracker(IterableSimpleNamespace(**cfg))
+    mot = TRACKER_MAP[tracker](IterableSimpleNamespace(**cfg))
     tracked = {}
     for f in range(1, max(frames, default=0) + 1):
         preds = frames.get(f, [])
@@ -197,10 +206,26 @@ def track(frames: dict[int, list[Pred]], **settings) -> dict[int, list[Pred]]:
             cfg["same_object_iou"],
         ).tolist()
         boxes = np.array([[*xyxy[i], preds[i].score, 0] for i in keep]).reshape(-1, 6)
-        out = tracker.update(Boxes(boxes, orig_shape=(0, 0)))  # shape unused
+        img = images(f) if images else None
+        out = mot.update(Boxes(boxes, orig_shape=(0, 0)), img)  # shape unused
         # A row is x1, y1, x2, y2, track id, score, class, index into boxes
         tracked[f] = [replace(preds[keep[int(r[7])]], track_id=int(r[4])) for r in out]
     return tracked
+
+
+def clip_images(clip_dir: Path) -> Callable:
+    """Frame number -> the clip's BGR image, for track(tracker="botsort").
+    Raises on a missing frame rather than return None, which would turn off
+    camera-motion compensation for that frame without a warning."""
+    import cv2
+
+    def read(f: int):
+        path = clip_dir / "img1" / f"{f:06d}.jpg"
+        if (img := cv2.imread(str(path))) is None:
+            raise FileNotFoundError(path)
+        return img
+
+    return read
 
 
 STAGES: dict[str, Stage] = {
@@ -213,6 +238,12 @@ STAGES: dict[str, Stage] = {
     "football1280-bytetrack-tuned": lambda clip_dir: track(
         football(clip_dir, imgsz=1280), **TUNED_TRACKER
     ),
+    "football1280-botsort-tuned": lambda clip_dir: track(
+        football(clip_dir, imgsz=1280),
+        clip_images(clip_dir),
+        tracker="botsort",
+        **TUNED_TRACKER,
+    ),
 }
 
 # Detection doesn't change between tracking trials and takes ~2 min a clip, so
@@ -224,4 +255,7 @@ TUNABLE: dict[str, Callable[..., dict[int, list[Pred]]]] = {
     "coco": coco,
     "football": football,
     "bytetrack": lambda clip_dir, **settings: track(_football1280(clip_dir), **settings),
+    "botsort": lambda clip_dir, **settings: track(
+        _football1280(clip_dir), clip_images(clip_dir), tracker="botsort", **settings
+    ),
 }

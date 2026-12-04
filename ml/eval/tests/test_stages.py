@@ -1,10 +1,12 @@
 from dataclasses import replace
 
+import cv2
+import numpy as np
 import pytest
 import torch
 from ultralytics.engine.results import Boxes
 
-from ml.eval.stages import COCO_IDS, Pred, top_ball, track, yolo_preds
+from ml.eval.stages import COCO_IDS, Pred, clip_images, top_ball, track, yolo_preds
 
 
 def boxes(*rows):
@@ -117,6 +119,40 @@ def test_track_rejects_an_unknown_setting():
     # A typo in a tuning --param would otherwise tune nothing, silently.
     with pytest.raises(TypeError, match="track_bufer"):
         track({1: [player(1)]}, track_bufer=50)
+
+
+def test_botsort_keeps_a_players_id_while_the_camera_pans():
+    # The camera pans 60 px a frame past a standing player whose box is 50 px
+    # wide, so his boxes in consecutive frames don't overlap. BoT-SORT's camera-
+    # motion compensation (#32) measures the pan from the background texture
+    # and shifts every track's predicted box by it.
+    rng = np.random.default_rng(0)
+    scene = cv2.GaussianBlur(rng.integers(0, 256, (360, 900), dtype=np.uint8), (0, 0), 3)
+    view = {f: cv2.cvtColor(scene[:, 60 * (f - 1) : 60 * (f - 1) + 640], cv2.COLOR_GRAY2BGR) for f in (1, 2, 3, 4)}
+    frames = {f: [Pred("player", 0.9, 400 - 60 * (f - 1), 150, 50, 100)] for f in view}
+
+    bytetrack = track(frames)
+    botsort = track(frames, images=view.get, tracker="botsort")
+
+    first = botsort[1][0].track_id
+    assert [p.track_id for f in (2, 3, 4) for p in botsort[f]] == [first] * 3
+    assert first not in [p.track_id for f in (2, 3, 4) for p in bytetrack[f]]
+
+
+def test_clip_images_reads_a_frame_by_its_number(tmp_path):
+    (tmp_path / "img1").mkdir()
+    cv2.imwrite(str(tmp_path / "img1" / "000003.jpg"), np.zeros((4, 6, 3), np.uint8))
+
+    assert clip_images(tmp_path)(3).shape == (4, 6, 3)
+
+
+def test_clip_images_fails_on_a_missing_frame(tmp_path):
+    # cv2.imread returns None for a missing jpg, and BoT-SORT would then skip
+    # camera-motion compensation for that frame without a word.
+    (tmp_path / "img1").mkdir()
+
+    with pytest.raises(FileNotFoundError, match="000003.jpg"):
+        clip_images(tmp_path)(3)
 
 
 def test_a_low_score_box_extends_its_track():
