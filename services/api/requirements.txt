@@ -1,4 +1,7 @@
 fastapi
+# 1.46.0 (2026-12-04) breaks FastAPI's telemetry: every request raises
+# "get_logger() takes 1 positional argument". Unpin once FastAPI supports it.
+opentelemetry-api==1.45.2
 uvicorn[standard]
 boto3[crt]
 pydantic
