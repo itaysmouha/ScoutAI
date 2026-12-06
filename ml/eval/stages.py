@@ -6,7 +6,7 @@ A stage takes an eval clip's folder and returns its predictions for each frame.
 
 import hashlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
@@ -37,6 +37,11 @@ TUNED_TRACKER = {
     "fuse_score": False,
     "same_object_iou": 0.75,
 }
+# camera_cuts() threshold (#33), picked on the tune split: the clips spliced
+# at 4 points per pair (120 cuts, 24 between two clips of one game), from the
+# JPEGs and from H.264. Real frames broke at most 0.18, cuts at least 0.90;
+# 0.4 is about the geometric mean (0.404).
+CUT_BREAK = 0.4
 
 
 @dataclass(frozen=True)
@@ -164,6 +169,7 @@ def track(
     frames: dict[int, list[Pred]],
     images: Callable | None = None,
     tracker: str = "bytetrack",
+    cuts: Iterable[int] = (),
     **settings,
 ) -> dict[int, list[Pred]]:
     """Give each box a ByteTrack ID (#30), with Ultralytics' bytetrack.yaml: a
@@ -179,7 +185,11 @@ def track(
 
     tracker="botsort" (#32) adds to ByteTrack camera-motion compensation and,
     with with_reid, appearance matching, both of which need images: frame
-    number -> BGR image."""
+    number -> BGR image.
+
+    cuts are the frames that start a new camera shot (#33, camera_cuts()).
+    Each one starts the tracker afresh, as at frame 1, so no ID spans a cut:
+    the same spot in another shot is usually someone else."""
     import numpy as np
     import torch
     from torchvision.ops import nms
@@ -193,8 +203,13 @@ def track(
         raise TypeError(f"unknown tracker settings: {sorted(unknown)}")
     cfg |= settings
     mot = TRACKER_MAP[tracker](IterableSimpleNamespace(**cfg))
-    tracked = {}
+    tracked, cuts, offset, top = {}, set(cuts), 0, 0
     for f in range(1, max(frames, default=0) + 1):
+        if f in cuts:
+            # reset() also restarts IDs at 1, so shift the new shot's IDs past
+            # every ID used so far.
+            mot.reset()
+            offset = top
         preds = frames.get(f, [])
         xyxy = [[p.x, p.y, p.x + p.w, p.y + p.h] for p in preds]
         # Per-class NMS (#26) can leave a player and a referee box on one
@@ -209,7 +224,10 @@ def track(
         img = images(f) if images else None
         out = mot.update(Boxes(boxes, orig_shape=(0, 0)), img)  # shape unused
         # A row is x1, y1, x2, y2, track id, score, class, index into boxes
-        tracked[f] = [replace(preds[keep[int(r[7])]], track_id=int(r[4])) for r in out]
+        tracked[f] = [
+            replace(preds[keep[int(r[7])]], track_id=int(r[4]) + offset) for r in out
+        ]
+        top = max([top, *(p.track_id for p in tracked[f])])
     return tracked
 
 
@@ -228,6 +246,60 @@ def clip_images(clip_dir: Path) -> Callable:
     return read
 
 
+def motion_breaks(images: Iterable) -> Iterator[float]:
+    """How much each BGR image breaks from the one before (0 for the first):
+    the share of the earlier image's corners (up to 300, on a 320x180 grey
+    copy) that optical flow can't follow into it as one camera motion, i.e. a
+    similarity transform RANSAC fits within 2 px. In a pan or a zoom most
+    corners still move with the camera; across a cut almost none do, even
+    between two shots of one stadium, whose colours match. An earlier image
+    with under 10 corners (a black frame) can't show a cut, so it scores 0; a
+    cut into such an image is still found, from the corners of the one before.
+
+    Known false cut: an LED board switching on or off across the picture (all
+    3 false cuts in the eval clips). At the coarsest pyramid level it sits in
+    nearly every corner's window: a white strip over 13% of a real frame's
+    height broke 0.97 (#33).
+    ORB and SIFT matching kept that local but separated real cuts from pans
+    less than half as well, and a false cut only splits a track, while a
+    missed one joins two players."""
+    import cv2
+
+    def broken(a, b) -> float:
+        corners = cv2.goodFeaturesToTrack(a, 300, 0.01, 7)
+        if corners is None or len(corners) < 10:
+            return 0.0  # nothing to follow, so no sign of a cut
+        moved, found, _ = cv2.calcOpticalFlowPyrLK(a, b, corners, None)
+        ok = found.ravel() == 1
+        if ok.sum() < 3:
+            return 1.0
+        _, inliers = cv2.estimateAffinePartial2D(
+            corners[ok], moved[ok], method=cv2.RANSAC, ransacReprojThreshold=2.0
+        )
+        return 1.0 - (0 if inliers is None else int(inliers.sum())) / len(corners)
+
+    before = None
+    for img in images:
+        grey = cv2.cvtColor(cv2.resize(img, (320, 180)), cv2.COLOR_BGR2GRAY)
+        yield 0.0 if before is None else broken(before, grey)
+        before = grey
+
+
+def camera_cuts(breaks: Iterable[float]) -> list[int]:
+    """Frame numbers (from 1) that start a new shot: those whose motion break
+    (motion_breaks()) is over CUT_BREAK."""
+    return [f for f, b in enumerate(breaks, start=1) if b > CUT_BREAK]
+
+
+def football_cuts(clip_dir: Path) -> dict[int, list[Pred]]:
+    """Tuned ByteTrack, started afresh at each camera cut (#33): the worker's
+    settings and cut rule, but cuts found in the clip's JPEGs, where the
+    worker decodes the uploaded video."""
+    frames = football(clip_dir, imgsz=1280)
+    images = map(clip_images(clip_dir), range(1, max(frames) + 1))
+    return track(frames, cuts=camera_cuts(motion_breaks(images)), **TUNED_TRACKER)
+
+
 STAGES: dict[str, Stage] = {
     "oracle": oracle,
     "coco640": partial(coco, imgsz=640),
@@ -244,6 +316,7 @@ STAGES: dict[str, Stage] = {
         tracker="botsort",
         **TUNED_TRACKER,
     ),
+    "football1280-bytetrack-cuts": football_cuts,
 }
 
 # Detection doesn't change between tracking trials and takes ~2 min a clip, so
