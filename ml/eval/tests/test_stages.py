@@ -6,7 +6,16 @@ import pytest
 import torch
 from ultralytics.engine.results import Boxes
 
-from ml.eval.stages import COCO_IDS, Pred, clip_images, top_ball, track, yolo_preds
+from ml.eval.stages import (
+    COCO_IDS,
+    Pred,
+    camera_cuts,
+    clip_images,
+    motion_breaks,
+    top_ball,
+    track,
+    yolo_preds,
+)
 
 
 def boxes(*rows):
@@ -169,3 +178,90 @@ def test_a_low_score_box_extends_its_track():
         replace(p, track_id=q.track_id)
         for p, q in zip(by_x(frames[2]), by_x(tracked[1]))
     ]
+
+
+def pan(hue: int, seed: int, n: int) -> list[np.ndarray]:
+    """n BGR frames of a camera panning 20 px a frame across a textured scene
+    of mostly one hue, like the pitch in a broadcast."""
+    rng = np.random.default_rng(seed)
+    noise = cv2.GaussianBlur(
+        rng.integers(0, 256, (180, 320 + 20 * n), dtype=np.uint8), (0, 0), 3
+    )
+    hsv = np.dstack([hue + noise // 32, np.full_like(noise, 200), noise])
+    scene = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+    return [scene[:, 20 * i : 20 * i + 320] for i in range(n)]
+
+
+def test_camera_cuts_finds_the_first_frame_of_a_new_shot():
+    frames = pan(hue=40, seed=0, n=10) + pan(hue=110, seed=1, n=10)
+
+    assert camera_cuts(motion_breaks(frames)) == [11]
+
+
+def test_a_cut_between_two_shots_of_the_same_colours_is_found():
+    # Two shots of one stadium share their colours, so only where things are
+    # tells them apart.
+    frames = pan(hue=40, seed=0, n=10) + pan(hue=40, seed=1, n=10)
+
+    assert camera_cuts(motion_breaks(frames)) == [11]
+
+
+def test_camera_cuts_ignores_a_pan():
+    assert camera_cuts(motion_breaks(pan(hue=40, seed=0, n=20))) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="known false cut (#33): the band dominates optical flow's coarsest "
+    "pyramid level; see motion_breaks()",
+)
+def test_a_band_of_the_picture_changing_colour_is_not_a_cut():
+    # Like an LED advertising board switching on while the camera pans: the
+    # rest of the picture still moves with the camera.
+    frames = [f.copy() for f in pan(hue=40, seed=0, n=10)]
+    for img in frames[5:]:
+        img[:30] = 255  # the top sixth turns white from frame 6
+
+    assert camera_cuts(motion_breaks(frames)) == []
+
+
+def test_still_shots_have_no_cut_until_the_picture_changes():
+    a, b = pan(hue=40, seed=0, n=1)[0], pan(hue=110, seed=1, n=1)[0]
+
+    assert camera_cuts(motion_breaks([a] * 5 + [b] * 5)) == [6]
+
+
+def test_ids_stay_unique_over_several_cuts_with_several_players():
+    # Three shots of two players; the second cut lands on a frame with no
+    # boxes. Each shot's IDs must start past every ID used before, not just
+    # the last shot's.
+    frames = {f: [player(f), player(f, x=900)] for f in (1, 2, 3, 4, 6, 7)}
+
+    tracked = track(frames, cuts=[3, 5])
+
+    shots = [{p.track_id for f in fs for p in tracked.get(f, [])} for fs in ((1, 2), (3, 4), (6, 7))]
+    assert [len(s) for s in shots] == [2, 2, 2]
+    assert len(set().union(*shots)) == 6
+
+
+def test_a_cut_starts_new_tracks_that_share_no_id_with_the_last_shot():
+    # The same spot after a cut shows someone else, in another shot. Ultralytics'
+    # reset() restarts IDs at 1, so without care the first new track would
+    # reuse the last shot's first ID.
+    frames = {f: [player(f)] for f in (1, 2, 3, 4)}
+
+    tracked = track(frames, cuts=[3])
+
+    before = {p.track_id for f in (1, 2) for p in tracked[f]}
+    after = {p.track_id for f in (3, 4) for p in tracked[f]}
+    assert len(before) == len(after) == 1 and not before & after
+    assert all(len(tracked[f]) == 1 for f in frames)  # a new shot's first box is kept
+
+
+def test_a_picture_without_corners_shows_no_cut():
+    # A plain grey or black picture gives optical flow nothing to follow, so it
+    # can't show a cut. A cut into it is still found from the picture before.
+    grey = np.full((180, 320, 3), 128, np.uint8)
+    shot = pan(hue=40, seed=0, n=1)[0]
+
+    assert camera_cuts(motion_breaks([grey] * 3 + [shot] * 2 + [grey])) == [6]

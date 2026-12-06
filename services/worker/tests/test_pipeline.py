@@ -90,7 +90,11 @@ def test_track_saves_each_detection_with_its_track_id(tmp_path):
         for x in (100.0, 900.0)
     ]
 
-    table = track(detections(rows, frames=3, fps=25.0), tmp_path / "tracks.parquet")
+    table = track(
+        detections(rows, frames=3, fps=25.0),
+        write_video(tmp_path / "clip.mp4", 3),
+        tmp_path / "tracks.parquet",
+    )
 
     saved = pq.read_table(tmp_path / "tracks.parquet")
     assert saved.to_pylist() == table.to_pylist()
@@ -109,7 +113,11 @@ def test_track_uses_the_tuned_settings(tmp_path):
         for f in (1, 2, 3)
     ]
 
-    table = track(detections(rows, frames=3, fps=25.0), tmp_path / "tracks.parquet")
+    table = track(
+        detections(rows, frames=3, fps=25.0),
+        write_video(tmp_path / "clip.mp4", 3),
+        tmp_path / "tracks.parquet",
+    )
 
     assert table.num_rows == 0
 
@@ -118,9 +126,31 @@ def test_track_reuses_saved_tracks(tmp_path):
     out = tmp_path / "tracks.parquet"
     pq.write_table(pa.Table.from_pylist([{"frame": 1, "track_id": 7}]), out)
 
-    table = track(detections(ROWS, frames=3, fps=2.0), out)
+    table = track(detections(ROWS, frames=3, fps=2.0), tmp_path / "missing.mp4", out)
 
     assert table.to_pylist() == [{"frame": 1, "track_id": 7}]
+
+
+def test_track_restarts_at_a_camera_cut_in_the_video(tmp_path):
+    # Frames 1-2 show one textured picture and 3-4 another: a cut at frame 3.
+    # A player standing in the same spot on both sides is in two shots, so
+    # gets two IDs (#33).
+    video = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 25, (320, 180))
+    for seed in (0, 0, 1, 1):
+        noise = np.random.default_rng(seed).integers(0, 256, (180, 320), dtype=np.uint8)
+        writer.write(cv2.cvtColor(cv2.GaussianBlur(noise, (0, 0), 3), cv2.COLOR_GRAY2BGR))
+    writer.release()
+    rows = [
+        {"frame": f, "cls": "player", "score": 0.9, "x": 100.0, "y": 300.0, "w": 50.0, "h": 100.0}
+        for f in (1, 2, 3, 4)
+    ]
+
+    table = track(detections(rows, frames=4, fps=25.0), video, tmp_path / "tracks.parquet")
+
+    ids = {r["frame"]: r["track_id"] for r in table.to_pylist()}
+    assert ids[1] == ids[2] != ids[3] == ids[4]
+
 
 def write_video(path: Path, n: int) -> Path:
     """An n-frame 25 fps mp4."""

@@ -22,7 +22,9 @@ from ml.eval.data import CACHE
 from ml.eval.stages import (
     TUNED_TRACKER,
     Pred,
+    camera_cuts,
     football_weights,
+    motion_breaks,
     pick_device,
     yolo_preds,
 )
@@ -51,7 +53,7 @@ def run_pipeline(job_id: str, s3, bucket: str, key: str) -> tuple[dict, bytes]:
     work = JOBS / job_id
     video = download(s3, bucket, key, work)
     dets = detect(video, work / "detections.parquet")
-    track(dets, work / "tracks.parquet")  # used by the player metrics to come
+    track(dets, video, work / "tracks.parquet")  # used by the player metrics to come
     metrics = summarise(job_id, dets)
     # The annotated video comes in a later epic.
     output = f"Placeholder output for job {job_id}\nInput: s3://{bucket}/{key}\n"
@@ -104,19 +106,23 @@ def detect(video: Path, out: Path) -> pa.Table:
     return pq.read_table(out)
 
 
-def track(dets: pa.Table, out: Path) -> pa.Table:
+def track(dets: pa.Table, video: Path, out: Path) -> pa.Table:
     """Add each detection's ByteTrack ID (#30) as a track_id column. Boxes the
     tracker drops are left out (see ml.eval.stages.track), so there are fewer
-    rows than detections; the frame count and fps carry over."""
+    rows than detections; the frame count and fps carry over. Tracking starts
+    afresh at each camera cut (#33). Cuts are found by decoding the video
+    again rather than during detection, so the detections file stays as it
+    was; the extra pass took about 3% of detection's time when measured."""
     if not out.exists():
-        frames: dict[int, list[Pred]] = {}
+        cuts = camera_cuts(motion_breaks(frames(video)))
+        by_frame: dict[int, list[Pred]] = {}
         for r in dets.to_pylist():
-            frames.setdefault(r["frame"], []).append(
+            by_frame.setdefault(r["frame"], []).append(
                 Pred(r["cls"], r["score"], r["x"], r["y"], r["w"], r["h"])
             )
         rows = [
             {"frame": f, **asdict(p)}
-            for f, ps in bytetrack(frames, **TUNED_TRACKER).items()
+            for f, ps in bytetrack(by_frame, cuts=cuts, **TUNED_TRACKER).items()
             for p in ps
         ]
         save(rows, TRACKS.with_metadata(dets.schema.metadata), out)

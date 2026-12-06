@@ -3,6 +3,7 @@
 import pytest
 
 from ml.eval.compare import table
+from ml.eval.cuts import ids_across, splice
 from ml.eval.errors import frame_errors
 from ml.eval.ground_truth import Box
 from ml.eval.stages import Pred
@@ -60,3 +61,19 @@ def test_table_shows_deltas_vs_first_stage():
     out = table(runs)
     assert "| det/mAP | 0.250 | 0.500 | +0.250 |" in out
     assert "| det/AP/ball | - | 0.100 | - |" in out
+
+
+def test_splice_takes_the_frames_before_the_cut_from_the_first_clip():
+    a = {1: ["a1"], 2: ["a2"], 3: ["a3"]}
+    b = {1: ["b1"], 3: ["b3"]}  # frame 2 has no boxes
+
+    assert splice(a, b, at=2) == {1: ["a1"], 3: ["b3"]}
+
+
+def test_ids_across_counts_ids_seen_on_both_sides_of_the_cut():
+    def tracked(*ids):
+        return [Pred("player", 0.9, 0, 0, 10, 20, track_id=i) for i in ids]
+
+    frames = {1: tracked(1, 2), 2: tracked(2), 3: tracked(3)}
+
+    assert ids_across(frames, at=2) == 1  # only ID 2
