@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 import boto3
 
@@ -39,19 +40,39 @@ CLIPS = ["SNGS-116", "SNGS-123", "SNGS-138", "SNGS-148", "SNGS-190", "SNGS-194"]
 TUNE_CLIPS = ["SNGS-025", "SNGS-031", "SNGS-041", "SNGS-050", "SNGS-082", "SNGS-091"]
 
 
-class HttpFile(io.RawIOBase):
-    """Seekable read-only file over HTTP Range requests."""
+class _SameHostAuth(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but drop the Authorization header when the host changes,
+    so a token for huggingface.co never reaches the CDN it redirects big files to."""
 
-    def __init__(self, url):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new and urlsplit(new.full_url).netloc != urlsplit(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+_open = urllib.request.build_opener(_SameHostAuth).open
+TIMEOUT = 60  # seconds without data before a request is retried, not left hanging
+
+
+class HttpFile(io.RawIOBase):
+    """Seekable read-only file over HTTP Range requests.
+
+    headers (e.g. a Hugging Face token) go only to the source URL's host.
+    """
+
+    def __init__(self, url, headers=None):
         self.source = url
+        self.headers = headers or {}
         self.url, self.size = self._resolve()
         self.pos = 0
 
     def _resolve(self):
-        with urllib.request.urlopen(
-            urllib.request.Request(self.source, method="HEAD")
+        with _open(
+            urllib.request.Request(self.source, method="HEAD", headers=self.headers),
+            timeout=TIMEOUT,
         ) as r:
-            return r.url, int(r.headers["Content-Length"])  # the signed CDN URL
+            return r.url, int(r.headers["Content-Length"])  # CDN URL if redirected
 
     def readable(self):
         return True
@@ -72,19 +93,24 @@ class HttpFile(io.RawIOBase):
         n = min(len(b), self.size - self.pos)
         if n <= 0:
             return 0
-        headers = {"Range": f"bytes={self.pos}-{self.pos + n - 1}"}
-        for attempt in range(5):  # long builds see dropped connections and expired URLs
+        # Long builds see dropped connections, Wi-Fi outages and expired URLs:
+        # 8 tries wait out about 2 minutes.
+        for attempt in range(8):
             try:
-                with urllib.request.urlopen(
-                    urllib.request.Request(self.url, headers=headers)
+                if attempt:
+                    self.url, _ = self._resolve()  # a fresh signed URL
+                headers = {"Range": f"bytes={self.pos}-{self.pos + n - 1}"}
+                if urlsplit(self.url).netloc == urlsplit(self.source).netloc:
+                    headers |= self.headers  # not redirected, e.g. a small hub file
+                with _open(
+                    urllib.request.Request(self.url, headers=headers), timeout=TIMEOUT
                 ) as r:
                     data = r.read()
                 break
             except (http.client.IncompleteRead, urllib.error.URLError, OSError):
-                if attempt == 4:
+                if attempt == 7:
                     raise
                 time.sleep(2**attempt)
-                self.url, _ = self._resolve()
         b[: len(data)] = data
         self.pos += len(data)
         return len(data)

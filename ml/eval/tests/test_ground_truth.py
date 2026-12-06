@@ -1,6 +1,24 @@
 import json
 
-from ml.eval.ground_truth import Box, load_clip
+from ml.eval.ground_truth import Box, load_clip, load_mot
+
+
+def test_load_mot_groups_rows_by_1_based_frame_as_person_boxes(tmp_path):
+    # SoccerTrack v2's MOT files: frame (0-based),id,left,top,width,height,-1,-1,-1,-1
+    path = tmp_path / "128057.txt"
+    path.write_text(
+        "0,7,1840,710,108,242,-1,-1,-1,-1\n"
+        "0,8,612.5,540,96,228,-1,-1,-1,-1\n"
+        "1,7,1844,708,108,243,-1,-1,-1,-1\n"
+    )
+
+    assert load_mot(path) == {
+        1: [
+            Box(7, "person", None, 1840, 710, 108, 242),
+            Box(8, "person", None, 612.5, 540, 96, 228),
+        ],
+        2: [Box(7, "person", None, 1844, 708, 108, 243)],
+    }
 
 
 def test_load_clip(tmp_path):
