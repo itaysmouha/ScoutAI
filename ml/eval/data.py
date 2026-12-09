@@ -13,6 +13,24 @@ import boto3
 
 SPLITS = {"eval": "datasets/eval/", "tune": "datasets/tune/"}
 CACHE = Path(__file__).resolve().parents[2] / ".cache" / "eval"
+SOCCERTRACK = "datasets/soccertrack-v2/"  # built by ml/data/build_soccertrack.py
+
+
+def ensure_soccertrack(*paths: str) -> list[Path]:
+    """Download SoccerTrack v2 files if needed and return their local paths.
+
+    Paths are the dataset's own, e.g. "mot/128057.txt". Only the files asked for
+    are fetched, because one full match is 13-20 GB.
+    """
+    cache = CACHE.parent / "soccertrack-v2"
+    s3 = None
+    for path in paths:
+        dest = cache / path
+        if not dest.exists():  # download_file renames into place only when complete
+            s3 = s3 or boto3.client("s3")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            s3.download_file(os.environ["S3_BUCKET"], SOCCERTRACK + path, str(dest))
+    return [cache / p for p in paths]
 
 
 def ensure_eval_set(split: str = "eval") -> list[Path]:

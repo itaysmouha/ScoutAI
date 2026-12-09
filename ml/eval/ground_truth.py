@@ -1,6 +1,9 @@
-"""Load SoccerNet GSR ground truth (Labels-GameState.json) for one eval clip."""
+"""Load ground truth: SoccerNet GSR (Labels-GameState.json) for one eval clip, or a
+SoccerTrack v2 MOT file (#79)."""
 
+import csv
 import json
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +24,29 @@ def load_clip(clip_dir: str | Path) -> dict[int, list[Box]]:
     return boxes_by_frame(
         json.loads((Path(clip_dir) / "Labels-GameState.json").read_text())
     )
+
+
+def load_mot(path: str | Path) -> dict[int, list[Box]]:
+    """Map frame (1-based, like the rest of the repo) to boxes from SoccerTrack v2's
+    mot/<match>.txt, the MOTChallenge format with 0-based frames of the 4-minute
+    clip mot/clips/<match>.mp4. Its boxes are the 22 players and goalkeepers only
+    (no referees, no ball) with no role or team, so each is a "person", the class
+    the detection scorer merges all roles into."""
+    frames: dict[int, list[Box]] = defaultdict(list)
+    with open(path, newline="") as f:
+        for frame, track_id, x, y, w, h, *_ in csv.reader(f):
+            frames[int(frame) + 1].append(
+                Box(
+                    int(track_id),
+                    "person",
+                    None,
+                    float(x),
+                    float(y),
+                    float(w),
+                    float(h),
+                )
+            )
+    return dict(frames)
 
 
 def boxes_by_frame(labels: dict) -> dict[int, list[Box]]:

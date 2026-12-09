@@ -7,3 +7,5 @@ sn-trackeval
 ultralytics==8.4.213
 optuna==5.0.0
 lap==0.5.14
+ijson
+pyarrow
