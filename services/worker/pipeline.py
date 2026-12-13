@@ -5,9 +5,11 @@ is skipped when that file already exists. So a retried job doesn't download or
 detect again, and tracking (#30) can re-run on saved detections.
 """
 
-from collections.abc import Iterator
+import shutil
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from datetime import datetime, timezone
+from itertools import batched
 from pathlib import Path
 
 import cv2
@@ -40,6 +42,9 @@ DETECT_CONF = 0.1
 # detector calls some teams' players referees (#26), until team assignment
 # decides roles.
 COUNT_CONF = 0.2
+# Detections are saved every CHUNK frames, so a restarted worker loses at most
+# one chunk: a minute of 25 fps video, about 3.5 minutes of work on an M2 (#29).
+CHUNK = 1500
 PEOPLE = ["player", "goalkeeper", "referee"]
 SCHEMA = pa.schema(
     [("frame", pa.int32()), ("cls", pa.string())]
@@ -48,11 +53,14 @@ SCHEMA = pa.schema(
 TRACKS = SCHEMA.append(pa.field("track_id", pa.int32()))
 
 
-def run_pipeline(job_id: str, s3, bucket: str, key: str) -> tuple[dict, bytes]:
-    """Analyse s3://bucket/key and return the metrics JSON and the output file."""
+def run_pipeline(
+    job_id: str, s3, bucket: str, key: str, progress: Callable[[int], None]
+) -> tuple[dict, bytes]:
+    """Analyse s3://bucket/key and return the metrics JSON and the output file.
+    progress is called with the percentage of the job done as it goes."""
     work = JOBS / job_id
     video = download(s3, bucket, key, work)
-    dets = detect(video, work / "detections.parquet")
+    dets = detect(video, work / "detections.parquet", progress)
     track(dets, video, work / "tracks.parquet")  # used by the player metrics to come
     metrics = summarise(job_id, dets)
     # The annotated video comes in a later epic.
@@ -70,11 +78,16 @@ def download(s3, bucket: str, key: str, work: Path) -> Path:
     return video
 
 
-def frames(video: Path) -> Iterator[np.ndarray]:
-    """Decode the video one frame at a time, in the BGR order Ultralytics expects."""
+def frames(video: Path, start: int = 0) -> Iterator[np.ndarray]:
+    """Decode the video one frame at a time, in the BGR order Ultralytics
+    expects, from frame start + 1. The skipped frames are grabbed but not
+    converted, which is cheaper than reading them and always lands on the
+    exact frame, which seeking doesn't promise for every codec."""
     cap = cv2.VideoCapture(str(video))
+    for _ in range(start):
+        cap.grab()
     ok, frame = cap.read()
-    if not ok:
+    if not ok and not start:
         raise ValueError(f"no frames could be decoded from {video.name}")
     while ok:
         yield frame
@@ -82,27 +95,47 @@ def frames(video: Path) -> Iterator[np.ndarray]:
     cap.release()
 
 
-def detect(video: Path, out: Path) -> pa.Table:
+def detect(video: Path, out: Path, progress: Callable[[int], None] = lambda pct: None) -> pa.Table:
     """Run the #26 football model on every frame and save one row per box.
     Frames are numbered from 1, as in the eval labels; frames with no boxes
-    have no rows, so the frame count and fps go in the file metadata."""
+    have no rows, so the frame count and fps go in the file metadata.
+
+    Boxes are saved CHUNK frames at a time in a folder named after out, and a
+    rerun starts after the last saved chunk, so a restarted worker carries on
+    where it stopped (#29). The chunks are merged into out at the end. After
+    each chunk, progress gets the job's percentage done: detection is about
+    95% of a job's time, and tracking the rest."""
     if not out.exists():
         # Checked first, so a video that can't be timed fails before hours of
         # detection rather than after.
-        fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS)
+        cap = cv2.VideoCapture(str(video))
+        fps, total = cap.get(cv2.CAP_PROP_FPS), cap.get(cv2.CAP_PROP_FRAME_COUNT)
         if not fps > 0:
             raise ValueError(f"can't read the frame rate of {video.name}")
         model, device = YOLO(football_weights()), pick_device()
-        rows, n = [], 0
-        for n, frame in enumerate(frames(video), start=1):
-            r = model.predict(
-                frame, conf=DETECT_CONF, imgsz=IMGSZ, device=device, verbose=False
-            )[0]
-            rows += [
-                {"frame": n, "cls": p.cls, "score": p.score, "x": p.x, "y": p.y, "w": p.w, "h": p.h}
-                for p in yolo_preds(r.boxes, r.names)
-            ]
-        save(rows, SCHEMA.with_metadata({"frames": str(n), "fps": str(fps)}), out)
+        parts = out.with_suffix("")
+        parts.mkdir(exist_ok=True)
+        done = len(list(parts.glob("*.parquet")))
+        if done:
+            print(f"Resuming detection after {done} saved chunks, at frame {done * CHUNK + 1}")
+        for i, chunk in enumerate(batched(frames(video, done * CHUNK), CHUNK), start=done):
+            rows = []
+            for n, frame in enumerate(chunk, start=i * CHUNK + 1):
+                r = model.predict(
+                    frame, conf=DETECT_CONF, imgsz=IMGSZ, device=device, verbose=False
+                )[0]
+                rows += [
+                    {"frame": n, "cls": p.cls, "score": p.score, "x": p.x, "y": p.y, "w": p.w, "h": p.h}
+                    for p in yolo_preds(r.boxes, r.names)
+                ]
+            meta = {"frames": str(n), "fps": str(fps)}
+            save(pa.Table.from_pylist(rows, SCHEMA.with_metadata(meta)), parts / f"{i:05d}.parquet")
+            if total > 0:  # some containers don't store a frame count
+                progress(min(95, int(95 * n / total)))
+        # The last chunk's metadata has the frame count of the whole video.
+        tables = [pq.read_table(p) for p in sorted(parts.glob("*.parquet"))]
+        save(pa.concat_tables(tables).replace_schema_metadata(tables[-1].schema.metadata), out)
+        shutil.rmtree(parts)
     return pq.read_table(out)
 
 
@@ -125,14 +158,14 @@ def track(dets: pa.Table, video: Path, out: Path) -> pa.Table:
             for f, ps in bytetrack(by_frame, cuts=cuts, **TUNED_TRACKER).items()
             for p in ps
         ]
-        save(rows, TRACKS.with_metadata(dets.schema.metadata), out)
+        save(pa.Table.from_pylist(rows, TRACKS.with_metadata(dets.schema.metadata)), out)
     return pq.read_table(out)
 
 
-def save(rows: list[dict], schema: pa.Schema, out: Path) -> None:
+def save(table: pa.Table, out: Path) -> None:
     """Write via a temporary file, so a crash mid-write leaves no half file at out."""
     tmp = out.with_suffix(".tmp")
-    pq.write_table(pa.Table.from_pylist(rows, schema), tmp)
+    pq.write_table(table, tmp)
     tmp.rename(out)
 
 

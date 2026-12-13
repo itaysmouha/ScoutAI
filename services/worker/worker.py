@@ -9,11 +9,13 @@
 
 import os
 import json
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from pipeline import run_pipeline
 
@@ -24,6 +26,8 @@ REGION     = os.getenv("AWS_REGION", "eu-central-1")
 QUEUE_URL  = os.environ["SQS_JOBS_URL"]   # SQS queue that holds job messages
 BUCKET     = os.environ["S3_BUCKET"]      # S3 bucket for inputs/outputs
 JOBS_TABLE = os.environ["JOBS_TABLE"]     # DynamoDB table tracking job statuses
+VISIBILITY = 300  # seconds a received job is hidden from other receives; matches infra/main.tf
+HEARTBEAT  = 60   # seconds between renewals of that, while a job runs
 
 # ----------------------------
 # Initialize AWS service clients
@@ -48,7 +52,8 @@ def update_status(job_id, status, extra=None):
 
     if extra:
         for k, v in extra.items():
-            expr += f", {k} = :{k}"
+            expr += f", #{k} = :{k}"
+            names[f"#{k}"] = k  # aliased too: error is also reserved
             vals[f":{k}"] = v
 
     ddb.update_item(
@@ -65,15 +70,28 @@ def process(job: dict):
     job_id    = job["jobId"]
     s3_key_in = job.get("s3KeyInput", "uploads/sample.mp4")
 
+    # 0️⃣ Don't run a finished job again if it's delivered again: its delete
+    # was lost, or it ran past SQS's 12 h visibility limit
+    if ddb.get_item(Key={"jobId": job_id}).get("Item", {}).get("status") == "COMPLETED":
+        print("Job already completed, skipping:", job_id)
+        return
+
     # 1️⃣ Mark job as "PROCESSING" in DynamoDB
     try:
         update_status(job_id, "PROCESSING")
     except ClientError as e:
         print("WARN: could not mark PROCESSING:", e)
 
+    def progress(pct):
+        # Detection runs locally, so a network drop mustn't fail hours of it
+        try:
+            update_status(job_id, "PROCESSING", extra={"progress": pct})
+        except (BotoCoreError, ClientError) as e:
+            print("WARN: could not save progress:", e)
+
     # 2️⃣ Run the analysis pipeline
     try:
-        metrics, output_bytes = run_pipeline(job_id, s3, BUCKET, s3_key_in)
+        metrics, output_bytes = run_pipeline(job_id, s3, BUCKET, s3_key_in, progress)
     except Exception as e:
         print("ERROR in pipeline:", e)
         update_status(job_id, "FAILED", extra={"error": str(e)})
@@ -106,37 +124,72 @@ def process(job: dict):
     update_status(
         job_id,
         "COMPLETED",
-        extra={"metricsKey": metrics_key, "s3KeyOutput": output_key},
+        extra={"metricsKey": metrics_key, "s3KeyOutput": output_key, "progress": 100},
     )
 
 # ----------------------------
 # Main event loop
 # ----------------------------
+def next_message():
+    """The next job message, or None if none came within the long poll."""
+    resp = sqs.receive_message(
+        QueueUrl=QUEUE_URL,
+        MaxNumberOfMessages=1,
+        WaitTimeSeconds=20,   # long polling
+        VisibilityTimeout=VISIBILITY,
+        MessageSystemAttributeNames=["ApproximateReceiveCount"],
+    )
+    return resp["Messages"][0] if "Messages" in resp else None
+
+
+@contextmanager
+def hidden(receipt):
+    """Keep a received message hidden from other receives while the block
+    runs, by renewing its visibility timeout every HEARTBEAT seconds: a full
+    match runs for hours, far past VISIBILITY. A failed renewal is logged and
+    the next one still tried, so a network drop shorter than VISIBILITY
+    changes nothing."""
+    stop = threading.Event()
+
+    def renew():
+        while not stop.wait(HEARTBEAT):
+            try:
+                sqs.change_message_visibility(
+                    QueueUrl=QUEUE_URL, ReceiptHandle=receipt, VisibilityTimeout=VISIBILITY
+                )
+            except (BotoCoreError, ClientError) as e:
+                print("WARN: could not renew the job's visibility:", e)
+
+    thread = threading.Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def handle(msg):
+    """Process one job message and delete it from the queue when done."""
+    try:
+        job = json.loads(msg["Body"])
+        print(f"Job {job['jobId']}, delivery {msg['Attributes']['ApproximateReceiveCount']}")
+        with hidden(msg["ReceiptHandle"]):
+            process(job)
+        sqs.delete_message(QueueUrl=QUEUE_URL, ReceiptHandle=msg["ReceiptHandle"])
+    except Exception as e:
+        print("ERROR processing job:", e)
+        # msg not deleted -> SQS will retry or send to DLQ
+
+
 def main():
     print("Worker started. Listening to queue:", QUEUE_URL)
 
     while True:
-        resp = sqs.receive_message(
-            QueueUrl=QUEUE_URL,
-            MaxNumberOfMessages=1,
-            WaitTimeSeconds=20,   # long polling
-            VisibilityTimeout=300 # hide from other workers for 5 mins
-        )
-
-        if "Messages" not in resp:
+        msg = next_message()
+        if msg is None:
             continue
-
-        msg = resp["Messages"][0]
-        receipt = msg["ReceiptHandle"]
-        job = json.loads(msg["Body"])
-
-        try:
-            process(job)
-            sqs.delete_message(QueueUrl=QUEUE_URL, ReceiptHandle=receipt)
-        except Exception as e:
-            print("ERROR processing job:", e)
-            # msg not deleted -> SQS will retry or send to DLQ
-
+        handle(msg)
         time.sleep(1)  # avoid tight loop
 
 # ----------------------------

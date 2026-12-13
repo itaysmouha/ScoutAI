@@ -57,6 +57,12 @@ def test_get_job(client, aws):
     assert res.json()["jobId"] == "job-1"
 
 
+def test_get_job_shows_the_workers_progress(client, aws):
+    put_job(aws, status="PROCESSING", progress=42)
+
+    assert client.get("/jobs/job-1").json()["progress"] == 42
+
+
 def test_get_missing_job_returns_404(client):
     assert client.get("/jobs/nope").status_code == 404
 

@@ -32,3 +32,4 @@ class JobItem(BaseModel):
     s3KeyOutput: Optional[str] = None
     metricsKey: Optional[str] = None
     updatedAt: Optional[str] = None
+    progress: Optional[int] = None  # percent, written by the worker while it runs

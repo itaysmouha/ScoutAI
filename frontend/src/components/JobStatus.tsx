@@ -77,7 +77,7 @@ export default function JobStatus({ jobId, pollMs = 2000, onDone }: JobStatusPro
   if (!job) return <div className="pill">Loading status…</div>;
 
   const isDone = job.status === "COMPLETED" || job.status === "FAILED";
-  const progressInfo = statusToProgress(job.status);
+  const progressInfo = statusToProgress(job);
 
   return (
     <>
@@ -322,11 +322,12 @@ function StatusPill({ status }: StatusPillProps) {
   );
 }
 
-function statusToProgress(status: Job["status"]): ProgressInfo {
+function statusToProgress({ status, progress }: Job): ProgressInfo {
   switch (status) {
     case "PENDING":
       return { percent: 0.25, text: "Queued" };
     case "PROCESSING":
+      if (progress != null) return { percent: progress / 100, text: `Analyzing clip… ${progress}%` };
       return { percent: 0.6, text: "Analyzing clip…" };
     case "COMPLETED":
       return { percent: 1, text: "Analysis complete" };
