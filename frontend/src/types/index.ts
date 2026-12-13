@@ -10,6 +10,7 @@ export interface Job {
   error?: string;
   createdAt?: string;
   updatedAt?: string;
+  progress?: number; // percent, written by the worker while it runs
 }
 
 export interface PresignedUploadResponse {

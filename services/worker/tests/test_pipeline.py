@@ -192,6 +192,90 @@ def test_detect_numbers_frames_from_1_and_saves_frame_count_and_fps(tmp_path, mo
     assert float(table.schema.metadata[b"fps"]) == 25.0
 
 
+def bright_yolo(seen: list, fail_on: int | None = None):
+    """A YOLO that finds one player per frame at x = the frame's brightness, so
+    a run that resumed at the wrong frame saves different boxes. Each predict
+    call is counted in seen, and call number fail_on raises, as if the worker
+    were killed there."""
+
+    class BrightYOLO:
+        def __init__(self, weights):
+            pass
+
+        def predict(self, frame, **settings):
+            seen.append(1)
+            if len(seen) == fail_on:
+                raise RuntimeError("killed")
+            x = float(frame.mean())
+            boxes = SimpleNamespace(
+                xyxy=np.array([[x, 0.0, x + 1.0, 1.0]]), conf=np.array([0.9]), cls=np.array([0.0])
+            )
+            return [SimpleNamespace(boxes=boxes, names={0: "player"})]
+
+    return BrightYOLO
+
+
+@pytest.fixture
+def chunks_of_2(monkeypatch):
+    monkeypatch.setattr(pipeline, "football_weights", lambda: "unused.pt")
+    monkeypatch.setattr(pipeline, "CHUNK", 2)
+
+
+def test_detect_resumes_after_the_last_saved_chunk(tmp_path, monkeypatch, chunks_of_2):
+    video = write_video(tmp_path / "clip.mp4", 5)
+    monkeypatch.setattr(pipeline, "YOLO", bright_yolo([]))
+    straight = detect(video, tmp_path / "straight.parquet")
+    out = tmp_path / "detections.parquet"
+
+    # Killed on frame 4: frames 1-2 were saved as a chunk, frame 3 was not.
+    monkeypatch.setattr(pipeline, "YOLO", bright_yolo([], fail_on=4))
+    with pytest.raises(RuntimeError, match="killed"):
+        detect(video, out)
+    seen = []
+    monkeypatch.setattr(pipeline, "YOLO", bright_yolo(seen))
+    table = detect(video, out)
+
+    assert len(seen) == 3  # frames 3-5 only
+    assert table.to_pylist() == straight.to_pylist()
+    assert table.schema.metadata[b"frames"] == b"5"
+    assert not (tmp_path / "detections").exists()  # the chunks go once merged
+
+
+def test_detect_finishes_from_saved_chunks_with_none_left_to_detect(tmp_path, monkeypatch, chunks_of_2):
+    # 4 frames in chunks of 2: both chunks were saved, then the worker was
+    # killed while merging them.
+    video, out = write_video(tmp_path / "clip.mp4", 4), tmp_path / "detections.parquet"
+    save = pipeline.save
+
+    def killed_while_merging(table, path):
+        if path == out:
+            raise RuntimeError("killed")
+        save(table, path)
+
+    monkeypatch.setattr(pipeline, "YOLO", bright_yolo([]))
+    monkeypatch.setattr(pipeline, "save", killed_while_merging)
+    with pytest.raises(RuntimeError, match="killed"):
+        detect(video, out)
+    monkeypatch.setattr(pipeline, "save", save)
+    seen = []
+    monkeypatch.setattr(pipeline, "YOLO", bright_yolo(seen))
+    table = detect(video, out)
+
+    assert seen == []
+    assert table["frame"].to_pylist() == [1, 2, 3, 4]
+    assert table.schema.metadata[b"frames"] == b"4"
+
+
+def test_detect_reports_progress_after_each_chunk(tmp_path, monkeypatch, chunks_of_2):
+    monkeypatch.setattr(pipeline, "YOLO", bright_yolo([]))
+    reported = []
+
+    detect(write_video(tmp_path / "clip.mp4", 5), tmp_path / "detections.parquet", reported.append)
+
+    # 95% of 2/5, 4/5 and 5/5 of the frames: tracking takes the last 5%.
+    assert reported == [38, 76, 95]
+
+
 def test_detect_rejects_a_video_without_a_frame_rate_before_detecting(tmp_path):
     junk = tmp_path / "junk.mp4"
     junk.write_bytes(b"not a video")
