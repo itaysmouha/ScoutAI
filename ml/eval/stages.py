@@ -7,7 +7,8 @@ A stage takes an eval clip's folder and returns its predictions for each frame.
 import hashlib
 import math
 import os
-from collections.abc import Callable, Iterable, Iterator
+import statistics
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
@@ -50,6 +51,13 @@ CUT_BREAK = 0.4
 # 0.48 anywhere takes it over, which undoes lock-on to a false ball. Gaps up
 # to 6 frames (0.24 s at 25 fps) are filled.
 BALL_TRACK = {"gate": 112.0, "low": 0.067, "restart": 0.056, "max_gap": 6, "switch": 0.48}
+# main_camera() thresholds (#80), from the tune split, where every frame is
+# the main camera: grass_share() was 0.34 at the lowest (1st percentile 0.39)
+# and the median person box at most 0.137 of the frame height (people from
+# score 0.2). Each limit leaves about a 2x margin; a close-up player fills
+# roughly half the frame height or more, and a crowd shot has almost no grass.
+MIN_GRASS = 0.2
+MAX_PERSON = 0.3
 
 
 @dataclass(frozen=True)
@@ -370,6 +378,51 @@ def camera_cuts(breaks: Iterable[float]) -> list[int]:
     """Frame numbers (from 1) that start a new shot: those whose motion break
     (motion_breaks()) is over CUT_BREAK."""
     return [f for f, b in enumerate(breaks, start=1) if b > CUT_BREAK]
+
+
+def grass_share(images: Iterable) -> Iterator[float]:
+    """The share of each BGR image that is pitch green: hue 30-90 of OpenCV's
+    0-180 (yellow-green to cyan-green), with saturation and brightness from 50
+    and 40, so grey stands, white lines and dark shadows don't count."""
+    import cv2
+
+    for img in images:
+        hsv = cv2.cvtColor(cv2.resize(img, (320, 180)), cv2.COLOR_BGR2HSV)
+        green = cv2.inRange(hsv, (30, 50, 40), (90, 255, 255))
+        yield cv2.countNonZero(green) / green.size
+
+
+def person_heights(
+    boxes: Iterable[tuple[int, float]], frames: int, frame_height: float
+) -> list[float]:
+    """For frames 1..frames, the median height of the frame's person boxes
+    (frame number, height in px) as a share of the frame height: 0.0 where
+    there are none."""
+    by_frame: dict[int, list[float]] = {}
+    for f, h in boxes:
+        by_frame.setdefault(f, []).append(h)
+    return [
+        statistics.median(by_frame[f]) / frame_height if f in by_frame else 0.0
+        for f in range(1, frames + 1)
+    ]
+
+
+def main_camera(
+    grass: Sequence[float], people: Sequence[float], cuts: Iterable[int]
+) -> list[bool]:
+    """Whether each frame (grass_share(), person_heights()) is the main
+    camera's wide view of play, which the metrics come from (#80). A frame
+    passes with grass from MIN_GRASS and people no taller than MAX_PERSON (a
+    close-up of a player on grass is still green); then each shot, from one
+    cut (#33) to the next, is kept or dropped whole by majority, a tie kept,
+    so one odd frame doesn't cut a hole in a shot."""
+    ok = [g >= MIN_GRASS and p <= MAX_PERSON for g, p in zip(grass, people, strict=True)]
+    starts = sorted({1, len(ok) + 1, *(c for c in cuts if c <= len(ok))})
+    out: list[bool] = []
+    for a, b in zip(starts, starts[1:]):
+        shot = ok[a - 1 : b - 1]
+        out += [2 * sum(shot) >= len(shot)] * len(shot)
+    return out
 
 
 def football_cuts(clip_dir: Path) -> dict[int, list[Pred]]:

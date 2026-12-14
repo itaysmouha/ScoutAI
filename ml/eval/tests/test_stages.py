@@ -12,7 +12,10 @@ from ml.eval.stages import (
     ball_track,
     camera_cuts,
     clip_images,
+    grass_share,
+    main_camera,
     motion_breaks,
+    person_heights,
     top_ball,
     track,
     yolo_preds,
@@ -344,3 +347,36 @@ def test_ball_track_does_not_fill_the_gap_before_a_jump():
 def test_a_strong_ball_in_the_gate_beats_a_stronger_one_outside_it():
     frames = {1: [ball(100, 0.9)], 2: [ball(110, 0.96), ball(900, 0.97)]}
     assert balls(ball_track(frames, **LOOSE)) == {1: 100, 2: 110}
+
+
+def test_grass_share_is_the_share_of_pitch_green_pixels():
+    green = np.zeros((180, 320, 3), np.uint8)
+    green[:] = cv2.cvtColor(np.uint8([[[50, 200, 150]]]), cv2.COLOR_HSV2BGR)
+    stands = green.copy()
+    stands[:90] = 128  # grey top half, like the crowd above the pitch
+
+    shares = list(grass_share([green, stands, np.full_like(green, 128)]))
+
+    assert shares == pytest.approx([1.0, 0.5, 0.0], abs=0.01)
+
+
+def test_person_heights_is_each_frames_median_box_height_over_the_frame_height():
+    boxes = [(1, 100.0), (1, 300.0), (1, 200.0), (3, 540.0)]
+
+    assert person_heights(boxes, frames=3, frame_height=1000) == [0.2, 0.0, 0.54]
+
+
+def test_main_camera_needs_grass_and_small_people():
+    # A cut at every frame, so each frame is a shot of its own.
+    grass = [0.6, 0.1, 0.6, 0.6]
+    people = [0.1, 0.1, 0.5, 0.0]  # frame 3: a close-up; frame 4: nobody found
+
+    assert main_camera(grass, people, cuts=[2, 3, 4]) == [True, False, False, True]
+
+
+def test_main_camera_decides_by_majority_in_each_shot():
+    # Shot 1 (frames 1-3) has one odd frame and is kept whole; shot 2 (4-6)
+    # is mostly crowd and dropped whole; shot 3 (7-8) is a tie and kept.
+    grass = [0.6, 0.1, 0.6, 0.1, 0.1, 0.6, 0.6, 0.1]
+
+    assert main_camera(grass, [0.1] * 8, cuts=[4, 7]) == [True] * 3 + [False] * 3 + [True] * 2

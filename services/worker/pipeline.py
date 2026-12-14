@@ -1,4 +1,4 @@
-"""The analysis pipeline: download → decode → detect → track → summarise.
+"""The analysis pipeline: download → decode → detect → views → track → summarise.
 
 Each slow stage saves its output in the job's folder, .cache/jobs/<jobId>/, and
 is skipped when that file already exists. So a retried job doesn't download or
@@ -9,7 +9,7 @@ import shutil
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from datetime import datetime, timezone
-from itertools import batched
+from itertools import batched, tee
 from pathlib import Path
 
 import cv2
@@ -26,7 +26,10 @@ from ml.eval.stages import (
     Pred,
     camera_cuts,
     football_weights,
+    grass_share,
+    main_camera,
     motion_breaks,
+    person_heights,
     pick_device,
     yolo_preds,
 )
@@ -51,6 +54,7 @@ SCHEMA = pa.schema(
     + [(k, pa.float32()) for k in ("score", "x", "y", "w", "h")]
 )
 TRACKS = SCHEMA.append(pa.field("track_id", pa.int32()))
+VIEWS = pa.schema([("frame", pa.int32()), ("break", pa.float64()), ("grass", pa.float64())])  # float64: float32(0.4) > CUT_BREAK
 
 
 def run_pipeline(
@@ -61,8 +65,9 @@ def run_pipeline(
     work = JOBS / job_id
     video = download(s3, bucket, key, work)
     dets = detect(video, work / "detections.parquet", progress)
-    track(dets, video, work / "tracks.parquet")  # used by the player metrics to come
-    metrics = summarise(job_id, dets)
+    shots = views(video, work / "views.parquet")
+    track(dets, shots, work / "tracks.parquet")  # used by the player metrics to come
+    metrics = summarise(job_id, dets, shots)
     # The annotated video comes in a later epic.
     output = f"Placeholder output for job {job_id}\nInput: s3://{bucket}/{key}\n"
     return metrics, output.encode()
@@ -139,15 +144,30 @@ def detect(video: Path, out: Path, progress: Callable[[int], None] = lambda pct:
     return pq.read_table(out)
 
 
-def track(dets: pa.Table, video: Path, out: Path) -> pa.Table:
+def views(video: Path, out: Path) -> pa.Table:
+    """Each frame's motion break, for camera cuts (#33), and grass share, for
+    the main-camera check (#80), from one more pass over the video, with the
+    frame height in the file metadata. It's a pass of its own so the
+    detections file stays as it was; on SNGS-116 it took 10 s to
+    detection's 192 s (#80)."""
+    if not out.exists():
+        moving, colours = tee(frames(video))  # zip below keeps them in step
+        rows = [
+            {"frame": f, "break": b, "grass": g}
+            for f, (b, g) in enumerate(zip(motion_breaks(moving), grass_share(colours)), start=1)
+        ]
+        height = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FRAME_HEIGHT)
+        save(pa.Table.from_pylist(rows, VIEWS.with_metadata({"height": str(height)})), out)
+    return pq.read_table(out)
+
+
+def track(dets: pa.Table, shots: pa.Table, out: Path) -> pa.Table:
     """Add each detection's ByteTrack ID (#30) as a track_id column. Boxes the
     tracker drops are left out (see ml.eval.stages.track), so there are fewer
     rows than detections; the frame count and fps carry over. Tracking starts
-    afresh at each camera cut (#33). Cuts are found by decoding the video
-    again rather than during detection, so the detections file stays as it
-    was; the extra pass took about 3% of detection's time when measured."""
+    afresh at each camera cut (#33) in shots, from views()."""
     if not out.exists():
-        cuts = camera_cuts(motion_breaks(frames(video)))
+        cuts = camera_cuts(shots["break"].to_pylist())
         by_frame: dict[int, list[Pred]] = {}
         for r in dets.to_pylist():
             by_frame.setdefault(r["frame"], []).append(
@@ -169,19 +189,28 @@ def save(table: pa.Table, out: Path) -> None:
     tmp.rename(out)
 
 
-def summarise(job_id: str, dets: pa.Table) -> dict:
+def summarise(job_id: str, dets: pa.Table, shots: pa.Table) -> dict:
     """The metrics JSON. Only the summary is real so far; team and player
     metrics need tracking and team assignment. Duration is frames / fps, so
-    it's approximate for variable-frame-rate (phone) video."""
+    it's approximate for variable-frame-rate (phone) video. People are
+    counted on the main camera's frames only (#80), and not at all if there
+    are none."""
     n = int(dets.schema.metadata[b"frames"])
     fps = float(dets.schema.metadata[b"fps"])
     people = dets.filter(pc.field("cls").isin(PEOPLE) & (pc.field("score") >= COUNT_CONF))
-    per_frame = np.bincount(people["frame"].to_numpy(), minlength=n + 1)[1:]
+    heights = person_heights(
+        zip(people["frame"].to_pylist(), people["h"].to_pylist()),
+        n,
+        float(shots.schema.metadata[b"height"]),
+    )
+    cuts = camera_cuts(shots["break"].to_pylist())
+    main = np.array(main_camera(shots["grass"].to_pylist(), heights, cuts), dtype=bool)
+    per_frame = np.bincount(people["frame"].to_numpy(), minlength=n + 1)[1:][main]
     return Metrics(
         jobId=job_id,
         generatedAt=datetime.now(timezone.utc).isoformat(),
         summary={
-            "playersDetected": round(float(np.median(per_frame))),
+            "playersDetected": round(float(np.median(per_frame))) if main.any() else None,
             "frames": n,
             "durationSeconds": round(n / fps, 2),
         },
