@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 import pipeline
 from metrics_schema import Metrics
-from pipeline import detect, download, frames, summarise, track
+from pipeline import detect, download, frames, summarise, track, views
 
 
 def detections(rows: list[dict], frames: int, fps: float) -> pa.Table:
@@ -21,6 +21,15 @@ def detections(rows: list[dict], frames: int, fps: float) -> pa.Table:
     return pa.Table.from_pylist(
         boxes, metadata={"frames": str(frames), "fps": str(fps)}
     )
+
+
+def shots(grass: list[float], height: float = 1000.0) -> pa.Table:
+    """A views-stage table for one shot (no cuts) with this grass per frame."""
+    rows = [{"frame": f, "break": 0.0, "grass": g} for f, g in enumerate(grass, start=1)]
+    return pa.Table.from_pylist(rows, metadata={"height": str(height)})
+
+
+PITCH = 0.6  # a main-camera frame's grass share
 
 
 # Frame 1 has no boxes. Frame 2 counts 2 (goalkeeper, referee); the ball and
@@ -35,7 +44,7 @@ ROWS = [
 
 
 def test_summary_is_the_median_people_per_frame_over_every_frame():
-    metrics = summarise("job-1", detections(ROWS, frames=3, fps=2.0))
+    metrics = summarise("job-1", detections(ROWS, frames=3, fps=2.0), shots([PITCH] * 3))
 
     parsed = Metrics.model_validate(json.loads(json.dumps(metrics)))  # as stored in S3
     assert parsed.jobId == "job-1"
@@ -49,10 +58,45 @@ def test_summary_is_the_median_people_per_frame_over_every_frame():
 
 @pytest.mark.parametrize("change", [{"schemaVersion": 2}, {"unknownField": 1}])
 def test_metrics_model_rejects_other_versions_and_unknown_fields(change):
-    metrics = summarise("job-1", detections(ROWS, frames=3, fps=2.0))
+    metrics = summarise("job-1", detections(ROWS, frames=3, fps=2.0), shots([PITCH] * 3))
 
     with pytest.raises(ValidationError):
         Metrics.model_validate({**metrics, **change})
+
+
+def test_summary_counts_people_on_main_camera_frames_only():
+    # Frames 4-6 are a crowd shot after a cut, with 9 people each. On every
+    # frame the median would be 7; on frames 1-3 only it stays 2 (#80).
+    crowd = [{"frame": f, "cls": "player", "score": 0.9} for f in (4, 5, 6) for _ in range(9)]
+    table = shots([PITCH] * 3 + [0.0] * 3)
+    table = table.set_column(1, "break", pa.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+
+    metrics = summarise("job-1", detections(ROWS + crowd, frames=6, fps=2.0), table)
+
+    assert metrics["summary"] == {"playersDetected": 2, "frames": 6, "durationSeconds": 3.0}
+
+
+def test_summary_leaves_out_people_when_no_frame_is_the_main_camera():
+    metrics = summarise("job-1", detections(ROWS, frames=3, fps=2.0), shots([0.0] * 3))
+
+    assert metrics["summary"] == {"frames": 3, "durationSeconds": 1.5}
+
+
+def test_views_saves_each_frames_break_and_grass_and_the_frame_height(tmp_path):
+    video = tmp_path / "clip.mp4"
+    green = cv2.cvtColor(np.uint8([[[50, 200, 150]]]), cv2.COLOR_HSV2BGR)
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 25, (64, 48))
+    for colour in (green, green, np.uint8([[[128, 128, 128]]])):
+        writer.write(np.tile(colour, (48, 64, 1)))
+    writer.release()
+    out = tmp_path / "views.parquet"
+
+    table = views(video, out)
+
+    assert table["frame"].to_pylist() == [1, 2, 3]
+    assert table["grass"].to_pylist() == pytest.approx([1.0, 1.0, 0.0], abs=0.05)
+    assert table.schema.metadata[b"height"] == b"48.0"
+    assert views(tmp_path / "missing.mp4", out).to_pylist() == table.to_pylist()  # reused
 
 
 class FakeS3:
@@ -92,7 +136,7 @@ def test_track_saves_each_detection_with_its_track_id(tmp_path):
 
     table = track(
         detections(rows, frames=3, fps=25.0),
-        write_video(tmp_path / "clip.mp4", 3),
+        views(write_video(tmp_path / "clip.mp4", 3), tmp_path / "views.parquet"),
         tmp_path / "tracks.parquet",
     )
 
@@ -115,7 +159,7 @@ def test_track_uses_the_tuned_settings(tmp_path):
 
     table = track(
         detections(rows, frames=3, fps=25.0),
-        write_video(tmp_path / "clip.mp4", 3),
+        views(write_video(tmp_path / "clip.mp4", 3), tmp_path / "views.parquet"),
         tmp_path / "tracks.parquet",
     )
 
@@ -126,7 +170,7 @@ def test_track_reuses_saved_tracks(tmp_path):
     out = tmp_path / "tracks.parquet"
     pq.write_table(pa.Table.from_pylist([{"frame": 1, "track_id": 7}]), out)
 
-    table = track(detections(ROWS, frames=3, fps=2.0), tmp_path / "missing.mp4", out)
+    table = track(detections(ROWS, frames=3, fps=2.0), shots([PITCH] * 3), out)
 
     assert table.to_pylist() == [{"frame": 1, "track_id": 7}]
 
@@ -146,7 +190,9 @@ def test_track_restarts_at_a_camera_cut_in_the_video(tmp_path):
         for f in (1, 2, 3, 4)
     ]
 
-    table = track(detections(rows, frames=4, fps=25.0), video, tmp_path / "tracks.parquet")
+    table = track(
+        detections(rows, frames=4, fps=25.0), views(video, tmp_path / "views.parquet"), tmp_path / "tracks.parquet"
+    )
 
     ids = {r["frame"]: r["track_id"] for r in table.to_pylist()}
     assert ids[1] == ids[2] != ids[3] == ids[4]
