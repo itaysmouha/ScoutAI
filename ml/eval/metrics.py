@@ -98,7 +98,34 @@ def ball(gt: Clips, preds: Clips) -> dict[str, float]:
     found = np.cumsum([hit for _, hit in hits])
     ok = found / np.arange(1, len(hits) + 1) >= 0.85
     recall = found[ok].max() / n_gt if n_gt and ok.any() else 0.0
-    return {"det/ball_recall_p85": float(recall)}
+    return {"det/ball_recall_p85": float(recall)} | continuity(gt, preds)
+
+
+def continuity(gt: Clips, preds: Clips) -> dict[str, float]:
+    """How well each frame's top-scoring ball follows the real one (#34), at
+    any score, since a ball track shows one ball or none:
+    coverage: share of frames with a labelled ball where it's found;
+    precision: share of frames showing a ball where it's the ball;
+    continuity: chance a found ball is found again in the next frame, if one
+    is labelled there (1 - breaks / found; a run lasts 1 / (1 - c) frames)."""
+    labelled = shown = found = breaks = 0
+    for clip, frames in gt.items():
+        before = False  # the ball was found in the frame before
+        for frame in sorted(frames):
+            true = next((b for b in frames[frame] if b.cls == "ball"), None)
+            balls = [p for p in preds[clip].get(frame, []) if p.cls == "ball"]
+            top = max(balls, key=lambda p: p.score, default=None)
+            hit = bool(true and top and _distance(true, top) <= max(true.w, true.h))
+            labelled += true is not None
+            shown += top is not None
+            found += hit
+            breaks += before and true is not None and not hit
+            before = hit
+    return {
+        "det/ball_coverage": found / labelled if labelled else 0.0,
+        "det/ball_precision": found / shown if shown else 0.0,
+        "det/ball_continuity": 1 - breaks / found if found else 0.0,
+    }
 
 
 def _distance(a: Box | Pred, b: Box | Pred) -> float:

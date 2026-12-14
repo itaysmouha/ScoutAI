@@ -136,6 +136,9 @@ PERSON_AND_BALL = [
     "det/mAP",
     "det/AP50",
     "det/ball_recall_p85",
+    "det/ball_coverage",
+    "det/ball_precision",
+    "det/ball_continuity",
 ]
 
 
@@ -206,6 +209,44 @@ def test_false_balls_scored_above_the_true_ones_ruin_precision(clips):
     low = edit(preds, lambda c, f, p: replace(p, score=0.5) if p.cls == "ball" else p)
     m = evaluate(gt, with_false_ball(low, 0.9))  # precision never rises above 0.5
     assert m["det/ball_recall_p85"] == 0.0
+
+
+def ball_in(clip, frame):
+    """Edit that drops the ball prediction in one frame of one clip."""
+    return lambda c, f, p: None if (c, f, p.cls) == (clip, frame, "ball") else p
+
+
+def test_a_lost_ball_lowers_coverage_and_breaks_the_run(clips):
+    gt, preds = clips  # 2 clips x 4 frames, a ball in each
+    m = evaluate(gt, edit(preds, ball_in("A", 2)))
+    assert m["det/ball_coverage"] == pytest.approx(7 / 8)
+    assert m["det/ball_precision"] == 1.0  # every ball shown is the ball
+    assert m["det/ball_continuity"] == pytest.approx(1 - 1 / 7)  # 1 break, 7 found
+
+
+def test_a_ball_lost_in_the_first_frame_breaks_nothing(clips):
+    gt, preds = clips  # no run had started, so none breaks
+    m = evaluate(gt, edit(preds, ball_in("A", 1)))
+    assert m["det/ball_coverage"] == pytest.approx(7 / 8)
+    assert m["det/ball_continuity"] == 1.0
+
+
+def test_only_the_top_scoring_ball_counts_for_continuity(clips):
+    gt, preds = clips  # oracle balls score 1.0
+    below = evaluate(gt, with_false_ball(preds, 0.5))
+    assert below["det/ball_coverage"] == below["det/ball_precision"] == 1.0
+    above = evaluate(gt, with_false_ball(preds, 1.5))  # outscores every true ball
+    assert above["det/ball_coverage"] == above["det/ball_precision"] == 0.0
+    assert above["det/ball_continuity"] == 0.0  # nothing found, so no run
+
+
+def test_a_ball_shown_where_none_is_labelled_lowers_precision(clips):
+    gt, preds = clips
+    gt["A"][4] = [b for b in gt["A"][4] if b.cls != "ball"]  # ball out of view
+    m = evaluate(gt, preds)
+    assert m["det/ball_coverage"] == 1.0  # 7 of 7 labelled balls found
+    assert m["det/ball_precision"] == pytest.approx(7 / 8)
+    assert m["det/ball_continuity"] == 1.0  # an unlabelled frame is no break
 
 
 def test_metric_names_are_valid_mlflow_names(clips):

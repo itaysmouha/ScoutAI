@@ -9,6 +9,7 @@ from ultralytics.engine.results import Boxes
 from ml.eval.stages import (
     COCO_IDS,
     Pred,
+    ball_track,
     camera_cuts,
     clip_images,
     motion_breaks,
@@ -265,3 +266,81 @@ def test_a_picture_without_corners_shows_no_cut():
     shot = pan(hue=40, seed=0, n=1)[0]
 
     assert camera_cuts(motion_breaks([grey] * 3 + [shot] * 2 + [grey])) == [6]
+
+
+def ball(x, score, y=500):
+    return Pred("ball", score, x, y, 14, 14)
+
+
+PLAYER = Pred("player", 0.9, 0, 0, 50, 100)
+LOOSE = {"gate": 30, "low": 0.1, "restart": 0.5, "max_gap": 5, "switch": 0.95}
+
+
+def balls(tracked):
+    """Frame -> x of its ball, for the frames that have one."""
+    xs = {f: [p.x for p in ps if p.cls == "ball"] for f, ps in tracked.items()}
+    assert all(len(x) <= 1 for x in xs.values()), "more than one ball in a frame"
+    return {f: x[0] for f, x in xs.items() if x}
+
+
+def test_ball_track_follows_the_ball_past_a_higher_scoring_false_one():
+    frames = {1: [ball(100, 0.9)], 2: [ball(110, 0.5), ball(900, 0.8)]}
+    assert balls(ball_track(frames, **LOOSE)) == {1: 100, 2: 110}
+
+
+def test_ball_track_drops_a_ball_that_jumps_too_far():
+    frames = {1: [ball(100, 0.9)], 2: [ball(900, 0.9)]}
+    assert balls(ball_track(frames, **LOOSE)) == {1: 100}
+
+
+def test_ball_track_needs_restart_score_to_start():
+    frames = {1: [ball(100, 0.4)], 2: [ball(110, 0.6)], 3: [ball(120, 0.2)]}
+    assert balls(ball_track(frames, **LOOSE)) == {2: 110, 3: 120}
+
+
+def test_ball_track_fills_a_short_gap_with_the_lower_end_score():
+    frames = {1: [ball(100, 0.9)], 4: [ball(160, 0.6, y=530)]}
+    tracked = ball_track(frames, **LOOSE)
+    assert balls(tracked) == {1: 100, 2: 120, 3: 140, 4: 160}
+    filled = [p for p in tracked[2] if p.cls == "ball"][0]
+    assert (filled.y, filled.score) == (510, 0.6)
+
+
+def test_ball_track_gate_grows_with_the_frames_since_the_last_ball():
+    # 150 px in 5 frames is 30 px a frame: in the gate, although 0.3 < restart
+    frames = {1: [ball(100, 0.9)], 6: [ball(250, 0.3)]}
+    assert balls(ball_track(frames, **LOOSE))[6] == 250
+
+
+def test_ball_track_leaves_a_long_gap_and_restarts_anywhere():
+    frames = {1: [ball(100, 0.9)], 8: [ball(900, 0.9)]}  # 6 missing frames > 5
+    assert balls(ball_track(frames, **LOOSE)) == {1: 100, 8: 900}
+
+
+def test_ball_track_restarts_at_a_cut_without_filling_across_it():
+    frames = {1: [ball(100, 0.9)], 3: [ball(120, 0.4)], 4: [ball(800, 0.9)]}
+    # cut at 3: the 0.4 ball can't start a track, and no fill from frame 1
+    assert balls(ball_track(frames, cuts=[3], **LOOSE)) == {1: 100, 4: 800}
+
+
+def test_ball_track_keeps_every_other_box():
+    frames = {1: [PLAYER, ball(100, 0.9), ball(500, 0.2)], 2: [PLAYER]}
+    tracked = ball_track(frames, **LOOSE)
+    assert tracked[1] == [PLAYER, ball(100, 0.9)]
+    assert tracked[2] == [PLAYER]
+
+
+def test_ball_track_jumps_to_a_strong_ball_outside_the_gate():
+    # locked on a false ball at 100-110, the real one scores past switch
+    frames = {1: [ball(100, 0.9)], 2: [ball(110, 0.5), ball(900, 0.97)]}
+    assert balls(ball_track(frames, **LOOSE)) == {1: 100, 2: 900}
+
+
+def test_ball_track_does_not_fill_the_gap_before_a_jump():
+    frames = {1: [ball(100, 0.9)], 3: [ball(900, 0.97)]}
+    assert balls(ball_track(frames, **LOOSE)) == {1: 100, 3: 900}
+
+
+def test_a_strong_ball_in_the_gate_beats_a_stronger_one_outside_it():
+    frames = {1: [ball(100, 0.9)], 2: [ball(110, 0.96), ball(900, 0.97)]}
+    assert balls(ball_track(frames, **LOOSE)) == {1: 100, 2: 110}

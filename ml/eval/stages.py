@@ -5,6 +5,7 @@ A stage takes an eval clip's folder and returns its predictions for each frame.
 """
 
 import hashlib
+import math
 import os
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
@@ -42,6 +43,13 @@ TUNED_TRACKER = {
 # JPEGs and from H.264. Real frames broke at most 0.18, cuts at least 0.90;
 # 0.4 is about the geometric mean (0.404).
 CUT_BREAK = 0.4
+# ball_track() settings tuned on the tune split (#34), 100 Optuna trials for
+# ball recall at 85% precision: 0.574 (top_ball) -> 0.621 there. The gate is
+# wide, 112 px a frame, since a kicked ball and a panning camera move it fast.
+# A ball from 0.067 extends the track and one from 0.056 starts it; one from
+# 0.48 anywhere takes it over, which undoes lock-on to a false ball. Gaps up
+# to 6 frames (0.24 s at 25 fps) are filled.
+BALL_TRACK = {"gate": 112.0, "low": 0.067, "restart": 0.056, "max_gap": 6, "switch": 0.48}
 
 
 @dataclass(frozen=True)
@@ -123,6 +131,79 @@ def top_ball(preds: list[Pred]) -> list[Pred]:
     if not balls:
         return preds
     return [p for p in preds if p.cls != "ball"] + [max(balls, key=lambda p: p.score)]
+
+
+def ball_track(
+    frames: dict[int, list[Pred]],
+    cuts: Iterable[int] = (),
+    *,
+    gate: float,
+    low: float,
+    restart: float,
+    max_gap: int,
+    switch: float,
+) -> dict[int, list[Pred]]:
+    """Follow the one ball through the clip (#34) instead of trusting each
+    frame's top score: about 12% of frames have a false ball (a head, a sock,
+    a line mark) outscoring the real one, which is still a candidate.
+
+    Once the ball is found, each frame takes its best ball from low up whose
+    centre is within gate px per elapsed frame of the last ball; balls further
+    off are outliers and dropped. A frame with none stays empty, and a gap of
+    up to max_gap frames is filled by interpolating between the two balls
+    around it, at the lower of their scores. After a longer gap, at a camera
+    cut (#33), and at the start, the track has to be found again: the best
+    ball from restart up. A ball from switch up anywhere also takes over,
+    unless one that strong is in the gate, without filling the gap: once the
+    track latches onto a false ball, the gate would otherwise drop even a
+    confident real one (288 eval frames in the first tuned run, #34). Every
+    other box is kept as it is. Frames are numbered from 1, as in track()."""
+    out = {
+        f: [p for p in frames.get(f, []) if p.cls != "ball"]
+        for f in range(1, max(frames, default=0) + 1)
+    }
+    cuts, last, at = set(cuts), None, 0
+    for f in out:
+        if f in cuts or f - at - 1 > max_gap:
+            last = None
+        candidates = sorted(
+            (p for p in frames.get(f, []) if p.cls == "ball"), key=lambda p: -p.score
+        )
+        jump = False
+        if last is None:
+            ok = [p for p in candidates if p.score >= restart]
+        else:
+            ok = [
+                p
+                for p in candidates
+                if p.score >= low and _centre_distance(last, p) <= gate * (f - at)
+            ]
+            strong = candidates and candidates[0].score >= switch
+            if strong and not (ok and ok[0].score >= switch):
+                ok, jump = candidates[:1], True
+        if not ok:
+            continue
+        pick = ok[0]
+        if last is not None and not jump:
+            for g in range(at + 1, f):
+                k = (g - at) / (f - at)
+                out[g].append(
+                    replace(
+                        last,
+                        score=min(last.score, pick.score),
+                        **{
+                            a: getattr(last, a) + (getattr(pick, a) - getattr(last, a)) * k
+                            for a in "xywh"
+                        },
+                    )
+                )
+        out[f].append(pick)
+        last, at = pick, f
+    return out
+
+
+def _centre_distance(a: Pred, b: Pred) -> float:
+    return math.hypot(a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2)
 
 
 def detect(
@@ -300,6 +381,14 @@ def football_cuts(clip_dir: Path) -> dict[int, list[Pred]]:
     return track(frames, cuts=camera_cuts(motion_breaks(images)), **TUNED_TRACKER)
 
 
+@cache
+def clip_cuts(clip_dir: Path) -> list[int]:
+    """The clip's camera cuts (#33), found in its JPEGs. Cached, so ball_track
+    tuning trials don't re-read every image."""
+    n = len(list((clip_dir / "img1").glob("*.jpg")))
+    return camera_cuts(motion_breaks(map(clip_images(clip_dir), range(1, n + 1))))
+
+
 STAGES: dict[str, Stage] = {
     "oracle": oracle,
     "coco640": partial(coco, imgsz=640),
@@ -317,6 +406,9 @@ STAGES: dict[str, Stage] = {
         **TUNED_TRACKER,
     ),
     "football1280-bytetrack-cuts": football_cuts,
+    "football1280-balltrack": lambda clip_dir: ball_track(
+        football(clip_dir, imgsz=1280), clip_cuts(clip_dir), **BALL_TRACK
+    ),
 }
 
 # Detection doesn't change between tracking trials and takes ~2 min a clip, so
@@ -330,5 +422,8 @@ TUNABLE: dict[str, Callable[..., dict[int, list[Pred]]]] = {
     "bytetrack": lambda clip_dir, **settings: track(_football1280(clip_dir), **settings),
     "botsort": lambda clip_dir, **settings: track(
         _football1280(clip_dir), clip_images(clip_dir), tracker="botsort", **settings
+    ),
+    "balltrack": lambda clip_dir, **settings: ball_track(
+        _football1280(clip_dir), clip_cuts(clip_dir), **settings
     ),
 }
