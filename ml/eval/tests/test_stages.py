@@ -13,9 +13,11 @@ from ml.eval.stages import (
     camera_cuts,
     clip_images,
     grass_share,
+    jersey_teams,
     main_camera,
     motion_breaks,
     person_heights,
+    shirt_colour,
     top_ball,
     track,
     yolo_preds,
@@ -380,3 +382,83 @@ def test_main_camera_decides_by_majority_in_each_shot():
     grass = [0.6, 0.1, 0.6, 0.1, 0.1, 0.6, 0.6, 0.1]
 
     assert main_camera(grass, [0.1] * 8, cuts=[4, 7]) == [True] * 3 + [False] * 3 + [True] * 2
+
+
+GRASS = (40, 150, 40)  # BGR
+RED, BLUE, YELLOW = (30, 30, 200), (200, 60, 30), (40, 220, 230)
+
+
+def lab(bgr):
+    return cv2.cvtColor(np.uint8([[bgr]]), cv2.COLOR_BGR2LAB)[0, 0].astype(float)
+
+
+def pitch(*people):
+    """A grass image with a person per (box, shirt BGR): a shirt over the top
+    half of the box, on a body a fifth of the box wide, so most of the torso
+    crop is grass and a median without the grass mask would be green."""
+    img = np.full((400, 600, 3), GRASS, np.uint8)
+    for p, shirt in people:
+        x, y, w, h = int(p.x), int(p.y), int(p.w), int(p.h)
+        img[y : y + h // 2, x + 2 * w // 5 : x + 3 * w // 5] = shirt
+        img[y + h // 2 : y + h, x + 2 * w // 5 : x + 3 * w // 5] = (20, 20, 20)  # shorts
+    return img
+
+
+def test_shirt_colour_is_the_shirt_not_the_grass_around_it():
+    p = Pred("player", 0.9, 100, 100, 60, 120)
+
+    assert np.allclose(shirt_colour(pitch((p, RED)), p), lab(RED)[1:], atol=2)
+
+
+def two_teams(top, bottom, n=4, cls="player"):
+    """n boxes in a row at y=50 and n at y=250, as (Pred, shirt BGR) pairs."""
+    return [(Pred(cls, 0.9, 20 + 70 * i, y, 40, 100), shirt) for y, shirt in ((50, top), (250, bottom)) for i in range(n)]
+
+
+def test_jersey_teams_splits_players_by_shirt_colour():
+    people = two_teams(RED, BLUE)
+
+    teams = [p.team for p in jersey_teams({1: [p for p, _ in people]}, lambda f: pitch(*people))[1]]
+
+    assert None not in teams
+    assert len(set(teams[:4])) == 1 and len(set(teams[4:])) == 1
+    assert teams[0] != teams[4]
+
+
+def test_jersey_teams_splits_by_kit_not_by_sun_and_shade():
+    # White and yellow kits, half of each team in shade: by lightness the sunny
+    # white and yellow shirts are closer to each other than to their own
+    # team-mates in shade (SNGS-041 and SNGS-050 on the tune split).
+    people = [
+        (Pred("player", 0.9, 20 + 70 * i, y, 40, 100), shirt)
+        for i, (y, shirt) in enumerate(
+            [(50, (235, 235, 235)), (50, (40, 225, 235)), (250, (60, 60, 60)), (250, (0, 100, 110))] * 2
+        )
+    ]
+
+    teams = [p.team for p in jersey_teams({1: [p for p, _ in people]}, lambda f: pitch(*people))[1]]
+
+    white, yellow = teams[0::2], teams[1::2]
+    assert len(set(white)) == 1 and len(set(yellow)) == 1 and white[0] != yellow[0]
+
+
+def test_a_goalkeeper_joins_the_team_with_the_nearest_shirt_colour():
+    # A yellow keeper is closer to red than to blue.
+    people = [*two_teams(RED, BLUE, n=2), (Pred("goalkeeper", 0.9, 400, 150, 40, 100), YELLOW)]
+
+    out = jersey_teams({1: [p for p, _ in people]}, lambda f: pitch(*people))[1]
+
+    assert out[0].team == out[1].team != out[2].team == out[3].team
+    assert out[4].team == out[0].team
+
+
+def test_boxes_called_referee_are_split_into_teams_like_players():
+    # The detector calls a whole team referees in some games (#26).
+    people = [*two_teams(RED, BLUE, n=2)[:2], *two_teams(RED, BLUE, n=2, cls="referee")[2:]]
+    frames = {1: [p for p, _ in people], 2: [Pred("ball", 0.5, 300, 300, 10, 10)]}
+
+    out = jersey_teams(frames, lambda f: pitch(*people))
+
+    assert None not in [p.team for p in out[1]]
+    assert out[1][0].team == out[1][1].team != out[1][2].team == out[1][3].team
+    assert out[2] == frames[2]
