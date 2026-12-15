@@ -86,19 +86,29 @@ def ball(gt: Clips, preds: Clips) -> dict[str, float]:
     hits, n_gt = [], 0  # (score, found a ball) for every ball prediction
     for clip, frames in gt.items():
         for frame, boxes in frames.items():
-            free = [b for b in boxes if b.cls == "ball"]
-            n_gt += len(free)
+            true = [b for b in boxes if b.cls == "ball"]
+            n_gt += len(true)
             balls = [p for p in preds[clip].get(frame, []) if p.cls == "ball"]
-            for p in sorted(balls, key=lambda p: -p.score):
-                near = [b for b in free if _distance(b, p) <= max(b.w, b.h)]
-                if near:
-                    free.remove(min(near, key=lambda b: _distance(b, p)))
-                hits.append((p.score, bool(near)))
+            hits += [(p.score, b is not None) for p, b in match_balls(true, balls)]
     hits.sort(key=lambda h: -h[0])
     found = np.cumsum([hit for _, hit in hits])
     ok = found / np.arange(1, len(hits) + 1) >= 0.85
     recall = found[ok].max() / n_gt if n_gt and ok.any() else 0.0
     return {"det/ball_recall_p85": float(recall)} | continuity(gt, preds)
+
+
+def match_balls(true: list[Box], preds: list[Pred]) -> list[tuple[Pred, Box | None]]:
+    """Each ball prediction, in score order, with the true ball it finds or None.
+    A prediction finds the nearest unclaimed ball whose centre is within that
+    ball's longer side of its own centre."""
+    free, out = list(true), []
+    for p in sorted(preds, key=lambda p: -p.score):
+        near = [b for b in free if _distance(b, p) <= max(b.w, b.h)]
+        b = min(near, key=lambda b: _distance(b, p), default=None)
+        if b is not None:
+            free.remove(b)
+        out.append((p, b))
+    return out
 
 
 def continuity(gt: Clips, preds: Clips) -> dict[str, float]:

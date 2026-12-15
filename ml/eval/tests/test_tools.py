@@ -34,6 +34,31 @@ def test_frame_errors_sorts_each_mistake():
     assert errs["role_swap"] == [(gt[1], preds[1])]
 
 
+def test_frame_errors_matches_balls_by_centre_distance():
+    # A 14 px ball: 6 px off is IoU < 0.5 but within the longer side, so found;
+    # 20 px off is beyond it, so the ball is missed and the prediction is false.
+    gt = [box("ball", 100, w=14, h=14), box("ball", 300, w=14, h=14)]
+    preds = [pred("ball", 106, w=14, h=14), pred("ball", 320, w=14, h=14)]
+    errs = frame_errors(gt, preds, conf=0.3)
+    assert errs["missed_ball"] == [gt[1]]
+    assert errs["false_ball"] == [preds[1]]
+
+
+def test_frame_errors_lets_each_ball_be_claimed_once_in_score_order():
+    gt = [box("ball", 100, w=14, h=14)]
+    preds = [pred("ball", 100, score=0.5, w=14, h=14), pred("ball", 104, w=14, h=14)]
+    errs = frame_errors(gt, preds, conf=0.3)
+    assert errs["missed_ball"] == []
+    assert errs["false_ball"] == [preds[0]]  # the lower score comes second
+
+
+def test_frame_errors_gives_a_prediction_the_nearest_ball():
+    gt = [box("ball", 100, w=14, h=14), box("ball", 106, w=14, h=14)]
+    errs = frame_errors(gt, [pred("ball", 105, w=14, h=14)], conf=0.3)
+    assert errs["missed_ball"] == [gt[0]]
+    assert errs["false_ball"] == []
+
+
 def test_frame_errors_ignores_low_scores():
     errs = frame_errors([box("player", 0)], [pred("player", 0, score=0.1)], conf=0.3)
     assert errs["missed_person"] == [box("player", 0)]
