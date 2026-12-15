@@ -3,8 +3,10 @@
     python -m ml.eval football1280 --save-preds     # once, keeps the predictions
     python -m ml.eval.errors football1280           # writes .cache/errors/eval/football1280/
 
-Predictions at or above --conf are matched to ground truth per frame (IoU >= 0.5,
-players/goalkeepers/referees pooled as "person", like det/AP/person). Error types:
+Predictions at or above --conf are matched to ground truth per frame: people by
+IoU >= 0.5 (players/goalkeepers/referees pooled as "person", like det/AP/person),
+balls by centre distance (within the true box's longer side, like
+det/ball_recall_p85), since a ~14 px ball rarely reaches IoU 0.5. Error types:
 missed_ball, false_ball, missed_person, false_person, and role_swap (a matched
 person box with the wrong role). The worst frames of each type are drawn with
 the errors in red, other ground truth in green and other predictions in yellow.
@@ -22,7 +24,7 @@ from scipy.optimize import linear_sum_assignment
 from ml.eval import preds as saved
 from ml.eval.data import CACHE, SPLITS
 from ml.eval.ground_truth import load_clip
-from ml.eval.metrics import PERSON_OR_BALL, ROLES, iou
+from ml.eval.metrics import PERSON_OR_BALL, ROLES, iou, match_balls
 from ml.eval.stages import Pred
 
 CATEGORIES = ["missed_ball", "false_ball", "missed_person", "false_person", "role_swap"]
@@ -35,21 +37,23 @@ def frame_errors(gt: list, preds: list, conf: float) -> dict[str, list]:
     """Error type -> the boxes at fault (ground truth for misses, predictions otherwise)."""
     out = defaultdict(list)
     preds = [p for p in preds if p.score >= conf]
-    for coarse in ("person", "ball"):
-        g = [b for b in gt if PERSON_OR_BALL[b.cls] == coarse]
-        p = [b for b in preds if PERSON_OR_BALL[b.cls] == coarse]
-        ious = iou(g, p)
-        rows, cols = linear_sum_assignment(-ious) if ious.size else ([], [])
-        matched = [(r, c) for r, c in zip(rows, cols) if ious[r, c] >= 0.5]
-        hit_g, hit_p = {r for r, _ in matched}, {c for _, c in matched}
-        out[f"missed_{coarse}"] += [b for i, b in enumerate(g) if i not in hit_g]
-        out[f"false_{coarse}"] += [b for i, b in enumerate(p) if i not in hit_p]
-        if coarse == "person":
-            out["role_swap"] += [
-                (g[r], p[c])
-                for r, c in matched
-                if p[c].cls in ROLES and p[c].cls != g[r].cls
-            ]
+    g = [b for b in gt if PERSON_OR_BALL[b.cls] == "person"]
+    p = [b for b in preds if PERSON_OR_BALL[b.cls] == "person"]
+    ious = iou(g, p)
+    rows, cols = linear_sum_assignment(-ious) if ious.size else ([], [])
+    matched = [(r, c) for r, c in zip(rows, cols) if ious[r, c] >= 0.5]
+    hit_g, hit_p = {r for r, _ in matched}, {c for _, c in matched}
+    out["missed_person"] += [b for i, b in enumerate(g) if i not in hit_g]
+    out["false_person"] += [b for i, b in enumerate(p) if i not in hit_p]
+    out["role_swap"] += [
+        (g[r], p[c]) for r, c in matched if p[c].cls in ROLES and p[c].cls != g[r].cls
+    ]
+    pairs = match_balls(
+        [b for b in gt if b.cls == "ball"], [b for b in preds if b.cls == "ball"]
+    )
+    found = {id(b) for _, b in pairs if b is not None}
+    out["missed_ball"] += [b for b in gt if b.cls == "ball" and id(b) not in found]
+    out["false_ball"] += [p for p, b in pairs if b is None]
     return out
 
 
