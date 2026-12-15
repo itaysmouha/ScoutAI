@@ -58,6 +58,15 @@ BALL_TRACK = {"gate": 112.0, "low": 0.067, "restart": 0.056, "max_gap": 6, "swit
 # roughly half the frame height or more, and a crowd shot has almost no grass.
 MIN_GRASS = 0.2
 MAX_PERSON = 0.3
+# Pitch green in OpenCV HSV: hue 30-90 of 0-180 (yellow-green to cyan-green),
+# with saturation and brightness from 50 and 40, so grey stands, white lines
+# and dark shadows don't count.
+GRASS_HSV = ((30, 50, 40), (90, 255, 255))
+# shirt_colour() reads the shirt from this part of a person box, as shares of
+# its width (left, right) and height (top, bottom): the middle half across,
+# from below the head to above the shorts.
+TORSO = (0.25, 0.75, 0.15, 0.5)
+PEOPLE = ("player", "goalkeeper", "referee")
 
 
 @dataclass(frozen=True)
@@ -381,14 +390,12 @@ def camera_cuts(breaks: Iterable[float]) -> list[int]:
 
 
 def grass_share(images: Iterable) -> Iterator[float]:
-    """The share of each BGR image that is pitch green: hue 30-90 of OpenCV's
-    0-180 (yellow-green to cyan-green), with saturation and brightness from 50
-    and 40, so grey stands, white lines and dark shadows don't count."""
+    """The share of each BGR image that is pitch green (GRASS_HSV)."""
     import cv2
 
     for img in images:
         hsv = cv2.cvtColor(cv2.resize(img, (320, 180)), cv2.COLOR_BGR2HSV)
-        green = cv2.inRange(hsv, (30, 50, 40), (90, 255, 255))
+        green = cv2.inRange(hsv, *GRASS_HSV)
         yield cv2.countNonZero(green) / green.size
 
 
@@ -425,6 +432,71 @@ def main_camera(
     return out
 
 
+def shirt_colour(img, p: Pred):
+    """The shirt's colour without its lightness: the median Lab a and b of the
+    box's torso (TORSO) in the BGR image, leaving out pitch green (GRASS_HSV)
+    that shows past the body. Lab, because distance there follows how
+    different two colours look, which KMeans relies on. Lightness is dropped
+    because sun and shade change it more than kits differ: on the tune split,
+    where two clips are half in shade, it lifted team accuracy from 0.819 to
+    0.925, though clips in even light lost up to 0.04 (#35). The median, because
+    it ignores the numbers, stripes and arms that a mean would blend in. A
+    torso that is all green (a green kit) keeps every pixel."""
+    import cv2
+    import numpy as np
+
+    left, right, top, bottom = TORSO
+    crop = img[
+        max(0, int(p.y + p.h * top)) : math.ceil(p.y + p.h * bottom),
+        max(0, int(p.x + p.w * left)) : math.ceil(p.x + p.w * right),
+    ]
+    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3)
+    shirt = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), *GRASS_HSV).ravel() == 0
+    return np.median((lab[shirt] if shirt.any() else lab)[:, 1:], axis=0)
+
+
+def jersey_teams(
+    frames: dict[int, list[Pred]], images: Callable
+) -> dict[int, list[Pred]]:
+    """Split the clip's players into two teams by shirt colour (#35): KMeans
+    with k=2 over the shirt_colour() of every player box, so each team is the
+    cluster of its kit's colour. Boxes the detector calls referees are
+    clustered too, because in some games it calls a whole team referees (#26;
+    on the tune split, 4,462 and 6,610 boxes in two clips, #35); real referees get
+    a team as well, until #37 picks them out. Goalkeepers wear their own
+    colours, so they stay out of the clustering and join the team with the
+    nearest centre. The ball gets no team. Which team is "left" is arbitrary:
+    the eval scores either labelling. images: frame number -> BGR image."""
+    import cv2
+    import numpy as np
+
+    colours = {
+        (f, i): shirt_colour(img, p)
+        for f, ps in frames.items()
+        if any(p.cls in PEOPLE for p in ps)
+        for img in [images(f)]
+        for i, p in enumerate(ps)
+        if p.cls in PEOPLE
+    }
+    players = np.float32(
+        [c for (f, i), c in colours.items() if frames[f][i].cls != "goalkeeper"]
+    )
+    cv2.setRNGSeed(0)  # KMeans++ seeding is random; fix it so reruns agree
+    stop = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 0.1)
+    _, _, centres = cv2.kmeans(players, 2, None, stop, 5, cv2.KMEANS_PP_CENTERS)
+
+    def side(colour) -> str:
+        return ("left", "right")[int(np.linalg.norm(centres - colour, axis=1).argmin())]
+
+    return {
+        f: [
+            replace(p, team=side(colours[f, i])) if (f, i) in colours else p
+            for i, p in enumerate(ps)
+        ]
+        for f, ps in frames.items()
+    }
+
+
 def football_cuts(clip_dir: Path) -> dict[int, list[Pred]]:
     """Tuned ByteTrack, started afresh at each camera cut (#33): the worker's
     settings and cut rule, but cuts found in the clip's JPEGs, where the
@@ -459,6 +531,9 @@ STAGES: dict[str, Stage] = {
         **TUNED_TRACKER,
     ),
     "football1280-bytetrack-cuts": football_cuts,
+    "football1280-jersey": lambda clip_dir: jersey_teams(
+        football_cuts(clip_dir), clip_images(clip_dir)
+    ),
     "football1280-balltrack": lambda clip_dir: ball_track(
         football(clip_dir, imgsz=1280), clip_cuts(clip_dir), **BALL_TRACK
     ),
