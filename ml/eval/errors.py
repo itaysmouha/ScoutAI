@@ -3,10 +3,16 @@
     python -m ml.eval football1280 --save-preds     # once, keeps the predictions
     python -m ml.eval.errors football1280           # writes .cache/errors/eval/football1280/
 
-Predictions at or above --conf are matched to ground truth per frame: people by
-IoU >= 0.5 (players/goalkeepers/referees pooled as "person", like det/AP/person),
-balls by centre distance (within the true box's longer side, like
-det/ball_recall_p85), since a ~14 px ball rarely reaches IoU 0.5. Error types:
+Predictions are matched to ground truth per frame. People at or above --conf
+match by IoU >= 0.5 (players/goalkeepers/referees pooled as "person", like
+det/AP/person). Balls ignore --conf: each frame's top-scoring ball counts at any
+score, as det/ball_coverage and det/ball_precision score it, so missed_ball and
+false_ball are the frames those metrics count wrong. A ball track shows one ball
+or none, so for it that's every ball; other stages' lower balls are left out, as
+coverage leaves them out. A fixed cutoff hid real balls: at 0.3 the dump called
+1,969 football1280-balltrack balls missed where coverage misses 1,125 (#101).
+Balls match by centre distance (within the true box's longer side), since a
+~14 px ball rarely reaches IoU 0.5. Error types:
 missed_ball, false_ball, missed_person, false_person, and role_swap (a matched
 person box with the wrong role). The worst frames of each type are drawn with
 the errors in red, other ground truth in green and other predictions in yellow.
@@ -25,7 +31,7 @@ from ml.eval import preds as saved
 from ml.eval.data import CACHE, SPLITS
 from ml.eval.ground_truth import load_clip
 from ml.eval.metrics import PERSON_OR_BALL, ROLES, iou, match_balls
-from ml.eval.stages import Pred
+from ml.eval.stages import Pred, top_ball
 
 CATEGORIES = ["missed_ball", "false_ball", "missed_person", "false_person", "role_swap"]
 FONT = ImageFont.load_default(
@@ -36,9 +42,8 @@ FONT = ImageFont.load_default(
 def frame_errors(gt: list, preds: list, conf: float) -> dict[str, list]:
     """Error type -> the boxes at fault (ground truth for misses, predictions otherwise)."""
     out = defaultdict(list)
-    preds = [p for p in preds if p.score >= conf]
     g = [b for b in gt if PERSON_OR_BALL[b.cls] == "person"]
-    p = [b for b in preds if PERSON_OR_BALL[b.cls] == "person"]
+    p = [b for b in preds if PERSON_OR_BALL[b.cls] == "person" and b.score >= conf]
     ious = iou(g, p)
     rows, cols = linear_sum_assignment(-ious) if ious.size else ([], [])
     matched = [(r, c) for r, c in zip(rows, cols) if ious[r, c] >= 0.5]
@@ -49,7 +54,8 @@ def frame_errors(gt: list, preds: list, conf: float) -> dict[str, list]:
         (g[r], p[c]) for r, c in matched if p[c].cls in ROLES and p[c].cls != g[r].cls
     ]
     pairs = match_balls(
-        [b for b in gt if b.cls == "ball"], [b for b in preds if b.cls == "ball"]
+        [b for b in gt if b.cls == "ball"],
+        [b for b in top_ball(preds) if b.cls == "ball"],
     )
     found = {id(b) for _, b in pairs if b is not None}
     out["missed_ball"] += [b for b in gt if b.cls == "ball" and id(b) not in found]
@@ -87,7 +93,10 @@ def main() -> None:
     a.add_argument("stage")
     a.add_argument("--split", choices=SPLITS, default="eval")
     a.add_argument(
-        "--conf", type=float, default=0.3, help="ignore predictions below this score"
+        "--conf",
+        type=float,
+        default=0.3,
+        help="ignore person predictions below this score",
     )
     a.add_argument("--top", type=int, default=8, help="frames to draw per error type")
     args = a.parse_args()

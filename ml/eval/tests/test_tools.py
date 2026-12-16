@@ -6,6 +6,7 @@ from ml.eval.compare import table
 from ml.eval.cuts import ids_across, splice
 from ml.eval.errors import frame_errors
 from ml.eval.ground_truth import Box
+from ml.eval.metrics import continuity, match_balls
 from ml.eval.stages import Pred
 from ml.eval.tune import parse_param
 
@@ -37,19 +38,21 @@ def test_frame_errors_sorts_each_mistake():
 def test_frame_errors_matches_balls_by_centre_distance():
     # A 14 px ball: 6 px off is IoU < 0.5 but within the longer side, so found;
     # 20 px off is beyond it, so the ball is missed and the prediction is false.
-    gt = [box("ball", 100, w=14, h=14), box("ball", 300, w=14, h=14)]
-    preds = [pred("ball", 106, w=14, h=14), pred("ball", 320, w=14, h=14)]
-    errs = frame_errors(gt, preds, conf=0.3)
-    assert errs["missed_ball"] == [gt[1]]
-    assert errs["false_ball"] == [preds[1]]
+    near = frame_errors(
+        [box("ball", 100, w=14, h=14)], [pred("ball", 106, w=14, h=14)], conf=0.3
+    )
+    assert near["missed_ball"] == [] and near["false_ball"] == []
+    gt, far = box("ball", 300, w=14, h=14), pred("ball", 320, w=14, h=14)
+    errs = frame_errors([gt], [far], conf=0.3)
+    assert errs["missed_ball"] == [gt]
+    assert errs["false_ball"] == [far]
 
 
-def test_frame_errors_lets_each_ball_be_claimed_once_in_score_order():
+def test_match_balls_lets_each_ball_be_claimed_once_in_score_order():
     gt = [box("ball", 100, w=14, h=14)]
     preds = [pred("ball", 100, score=0.5, w=14, h=14), pred("ball", 104, w=14, h=14)]
-    errs = frame_errors(gt, preds, conf=0.3)
-    assert errs["missed_ball"] == []
-    assert errs["false_ball"] == [preds[0]]  # the lower score comes second
+    # the lower score comes second, so it finds nothing
+    assert match_balls(gt, preds) == [(preds[1], gt[0]), (preds[0], None)]
 
 
 def test_frame_errors_gives_a_prediction_the_nearest_ball():
@@ -57,6 +60,28 @@ def test_frame_errors_gives_a_prediction_the_nearest_ball():
     errs = frame_errors(gt, [pred("ball", 105, w=14, h=14)], conf=0.3)
     assert errs["missed_ball"] == [gt[0]]
     assert errs["false_ball"] == []
+
+
+def test_frame_errors_scores_the_top_ball_at_any_score_like_ball_coverage():
+    # The real ball at 0.1 is the frame's top ball, so det/ball_coverage counts it
+    # found even though it's under --conf; the weaker false ball isn't shown.
+    gt = [box("ball", 100, w=14, h=14)]
+    preds = [pred("ball", 100, score=0.1, w=14, h=14), pred("ball", 500, score=0.05)]
+    errs = frame_errors(gt, preds, conf=0.3)
+    assert errs["missed_ball"] == [] and errs["false_ball"] == []
+    assert continuity({"c": {1: gt}}, {"c": {1: preds}})["det/ball_coverage"] == 1.0
+
+
+def test_frame_errors_calls_a_false_top_ball_a_miss_like_ball_coverage():
+    # A false ball outscoring the real one is what the frame shows, so coverage
+    # misses the ball and precision counts the false one, whatever the real ball scored.
+    gt = [box("ball", 100, w=14, h=14)]
+    preds = [pred("ball", 500, score=0.6), pred("ball", 100, score=0.4, w=14, h=14)]
+    errs = frame_errors(gt, preds, conf=0.3)
+    assert errs["missed_ball"] == gt
+    assert errs["false_ball"] == [preds[0]]
+    scores = continuity({"c": {1: gt}}, {"c": {1: preds}})
+    assert scores["det/ball_coverage"] == 0.0 and scores["det/ball_precision"] == 0.0
 
 
 def test_frame_errors_ignores_low_scores():
